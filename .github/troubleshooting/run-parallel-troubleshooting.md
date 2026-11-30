@@ -16,6 +16,9 @@ Each entry has four parts:
 
 | What you see | Go to |
 |---|---|
+| RunParallel stops with `The selected browser "..." (...) does not support parallel runs.` | [RunParallel says the selected browser does not support parallel runs](#runparallel-says-the-selected-browser-does-not-support-parallel-runs) |
+| A run stops with `Unknown browser "..."` or `Named browsers (--browser) are not available ...` | [Choosing a browser with --browser](#choosing-a-browser-with---browser) |
+| RunTest stops with `--chrome_endpoint selects an ad-hoc remote browser and needs --base_url as well` | [RunTest refuses --chrome_endpoint without --base_url](#runtest-refuses---chrome_endpoint-without---base_url) |
 | RunTest killed after 1800 s although `PARALLEL.WORKER_TIMEOUT_SECONDS` is `0` (meant: disabled) | [PARALLEL.WORKER_TIMEOUT_SECONDS = 0 meant two different things](#parallelworker_timeout_seconds--0-meant-two-different-things) |
 | A RunParallel started with `--tags=" "` (blank) ran unfiltered or only by `--feature`/`--suite` | [RunParallel accepted a blank --tags and then dropped it](#runparallel-accepted-a-blank---tags-and-then-dropped-it) |
 | Rerun from the Test Runs console answers "Command not allowed!" | [Rerun console only accepts the two run actions](#rerun-console-only-accepts-the-two-run-actions) |
@@ -158,7 +161,7 @@ with "Provide at least one of --tags, --feature or --suite".
 - Nothing treated "zero matching scenarios" as an error. The expected counts were calculated, but only RunParallel looked at them, and it returned a success result after recording the failure, so the CLI/scheduler and the DB disagreed. Typical triggers: a tag with a typo, a tag filter that excludes the whole feature, a rerun with a mangled tag expression.
 
 **Fix**
-- Both actions decide through `RunScope::isEmptyScope()` once the expected scope is calculated (and the run row exists). The run is finalized with `error_message` = "No feature/scenario matched the requested scope/tags - nothing was run." and the action THROWS the same text with the `Run UID:` line. RunTest does it before the port, config and Behat; RunParallel before any lane starts. The run status is failed (error_message set).
+- Both actions decide through `RunScope::isEmptyScope()` once the expected scope is calculated (and the run row exists). The run is finalized with `error_message` = "No feature/scenario matched the requested scope/tags - nothing was run." and in the web console the action shows the same text as a NOT RUN message; on the command line it throws it, so the exit code is non-zero. Both carry the `Run UID:` line. RunTest does it before the port, config and Behat; RunParallel before any lane starts. The run status is failed (error_message set).
 
 **How to recognize it again.** An error with that text: check the tag expression (spelling, `@` prefix, the suite's own `filters.tags` when `--tags` is not given) and that the feature is inside the suite. A run with a UID, `error_message` set and no feature rows is this case.
 
@@ -800,31 +803,35 @@ that the shared process lifecycle is starting to drift again.
 - `Recovery: ... Chrome not reachable, restart requested` — the process died; see the Chrome
   process management sections above.
 
-## RunParallel stops with "does not support parallel lanes"
+## RunParallel says the selected browser does not support parallel runs
 
-**Symptom:** RunParallel fails immediately, before any lane starts, with:
-`The configured browser manager (...RemoteChromeManager) does not support parallel lanes.`
+**Symptom:** RunParallel stops before any lane starts with:
+`The selected browser "azure-chrome" (...RemoteChromeManager) does not support parallel runs.`
+In the web console this is a plain message. On the command line the action ends with an error exit code.
 
-**Cause:** The browser is configured as a remote browser (for example Chrome in an Azure container). A remote endpoint is a single browser. Parallel lanes would all share it, close each other's tabs and log each other out. Earlier versions did not check this and failed later in confusing ways.
-
-**What to do:**
-- For a remote browser, use RunTest. It runs one test session against the remote endpoint.
-- For parallel runs, set `BROWSER.MANAGER` to `LocalChromeManager` and fill `BROWSER.MANAGER_CONFIG` (at least `executable` and the port bands).
-
-## Browser settings moved to BROWSER.MANAGER / BROWSER.MANAGER_CONFIG
-
-**Symptom:** The log shows a deprecation warning about `PARALLEL.CHROME_*` or `REMOTE.*` keys or about the `chrome:` section in behat.yml, or a run fails with `No setter method found for UXON property "..."`.
-
-**Cause:** Browser settings are now configured like the metamodel connector: `BROWSER.MANAGER` selects the browser type, `BROWSER.MANAGER_CONFIG` holds its settings. Each browser type accepts only the settings it understands. A remote browser, for example, has no port bands.
+**Cause:** The browser chosen with `--browser` (or `BROWSER.DEFAULT` when `--browser` is not given) is a remote browser, for example Chrome in an Azure container. A remote endpoint is a single browser. Parallel lanes would all share it, close each other's tabs and log each other out, so RunParallel refuses it. Nothing was run and no run record was created.
 
 **What to do:**
-- Move the old values into `BROWSER.MANAGER_CONFIG`:
+- Run the tests with RunTest instead. It runs one session against the remote browser.
+- Or select a browser that supports parallel runs with `--browser=<name>`. The message lists them.
+
+## Browser settings moved to BROWSER.DEFAULT / BROWSER.DEFINITIONS
+
+**Symptom:** The log shows a deprecation warning about `BROWSER.MANAGER`, `BROWSER.MANAGER_CONFIG`, `PARALLEL.CHROME_*` or `REMOTE.*` keys or about the `chrome:` section in behat.yml, or a run fails with `No setter method found for UXON property "..."`.
+
+**Cause:** Browsers are now configured by name: `BROWSER.DEFINITIONS` holds one entry per browser, and each entry is configured like the metamodel connector - `manager` selects the browser type, `config` holds its settings. `BROWSER.DEFAULT` names the entry used when a run does not choose one with `--browser`. `BROWSER.MANAGER` / `BROWSER.MANAGER_CONFIG` are now legacy keys as well, like `PARALLEL.CHROME_*` and `REMOTE.*`. Each browser type accepts only the settings it understands. A remote browser, for example, has no port bands.
+
+**What to do:**
+- Create an entry in `BROWSER.DEFINITIONS` (for example `local-chrome`), set `manager` to the browser class (the former `BROWSER.MANAGER`) and move the old values into its `config`:
+  - `BROWSER.MANAGER_CONFIG` → the whole `config` object
   - `PARALLEL.CHROME_PATH` → `executable`
   - `PARALLEL.CHROME_HEADLESS` → `headless`
   - `PARALLEL.PORT_BAND_INTERACTIVE` / `PARALLEL.PORT_BAND_SCHEDULED` → `port_band_interactive` / `port_band_scheduled`
   - `REMOTE.CHROME_ENDPOINT` → `endpoint`
   - `REMOTE.BASE_URL` → `base_url`
-- If the error names a property, remove it from `BROWSER.MANAGER_CONFIG`: it does not apply to the selected browser type.
+- Set `BROWSER.DEFAULT` to the entry's name and remove the legacy keys.
+- `BROWSER.DEFINITIONS` in the installation replaces the shipped list completely: list every browser you use there, including the local one.
+- If the error names a property, remove it from that entry's `config`: it does not apply to the selected browser type.
 - A remote browser needs both `endpoint` and `base_url`. Without `base_url` the browser in the container would try to open the application under the server's own URL, which it usually cannot reach.
 
 ## RunParallel reports that the browser executable is not a file
@@ -835,7 +842,8 @@ that the shared process lifecycle is starting to drift again.
 could surface as a separate launch failure in each lane. The coordinator now checks it once before
 creating the run or starting workers.
 
-**What to do:** Check `BROWSER.MANAGER_CONFIG.executable`, the legacy `PARALLEL.CHROME_PATH`, or the
+**What to do:** Check `executable` in the `config` of the selected entry of `BROWSER.DEFINITIONS`, the
+legacy `BROWSER.MANAGER_CONFIG.executable` or `PARALLEL.CHROME_PATH`, or the
 `--chrome_path` override. Relative paths are resolved from the installation root; use the actual
 `chrome.exe`, not its containing directory.
 
@@ -844,14 +852,18 @@ creating the run or starting workers.
 **Symptom:** A run selects local Chrome instead of a configured legacy remote endpoint, or uses the
 default executable or headless setting instead of a legacy override.
 
-**Cause:** A shipped default `BROWSER.MANAGER` previously prevented the legacy configuration branch
-from running. The factory now checks the installation and user scopes: if neither selects a manager,
-legacy local values override local defaults and a legacy remote endpoint selects the remote manager
+**Cause:** As soon as `BROWSER.DEFAULT` or `BROWSER.DEFINITIONS` is set in the installation or user
+configuration, the named definitions are used and every legacy key is ignored. `BROWSER.MANAGER` /
+`BROWSER.MANAGER_CONFIG` are now legacy keys as well. Only when neither new key is set does the factory
+use the legacy keys present in the installation and user scopes, exactly as before: a non-empty
+`BROWSER.MANAGER` selects that class with `BROWSER.MANAGER_CONFIG`; otherwise legacy local values
+override the shipped `local-chrome` settings and a legacy remote endpoint selects the remote manager
 without importing local settings.
 
-**What to do:** Leave `BROWSER.MANAGER` unset in the installation and user layers while using legacy keys, or explicitly configure the
-manager and migrate all its settings to `BROWSER.MANAGER_CONFIG`. A deprecation warning identifies
-legacy settings still in use.
+**What to do:** Either keep only legacy keys (no `BROWSER.DEFAULT` / `BROWSER.DEFINITIONS`) in the
+installation and user layers, or migrate all settings into `BROWSER.DEFINITIONS` and set
+`BROWSER.DEFAULT`. A deprecation warning identifies legacy settings still in use; while it appears,
+`--browser` is refused.
 
 ## RunParallel banner shows a Chrome port that no lane uses
 
@@ -862,6 +874,25 @@ the default driver port in the banner. The banner now uses a port-free coordinat
 including any `bdt_parallel.yml` override, and passes the same band to the fleet.
 
 **What to do:** Compare `lanes on ports` in the banner with the lane port in the worker log. Check
-`bdt_parallel.yml` and `BROWSER.MANAGER_CONFIG.port_band_scheduled` if the band is unexpected.
+`bdt_parallel.yml` and `port_band_scheduled` in the `config` of the selected entry of `BROWSER.DEFINITIONS` if the band is unexpected.
 The coordinator reference now declares the parallel-lane capability as well as the browser interface,
 so banner calls to the lane-specific description are checked without changing runtime behavior.
+
+## Choosing a browser with --browser
+
+**Symptom:** A run stops with `Unknown browser "<name>"` or with `Named browsers (--browser) are not available ...`.
+
+**Cause:** `--browser` picks one entry of `BROWSER.DEFINITIONS` by its name. Without `--browser`, `BROWSER.DEFAULT` is used. The first message means no entry has that name. The second means the installation still configures the browser with old keys (`REMOTE.*`, `PARALLEL.CHROME_*`, `BROWSER.MANAGER`), which know only one browser.
+
+**What to do:**
+- Use one of the names listed in the message, or add the browser to `BROWSER.DEFINITIONS`. Each entry needs `manager` (the browser class) and `config` (its settings).
+- If an installation overrides `BROWSER.DEFINITIONS`, it replaces the whole list from the package: list every browser you use there, including the local one.
+- To migrate old keys, move them into a definition and set `BROWSER.DEFAULT` to its name.
+
+## RunTest refuses --chrome_endpoint without --base_url
+
+**Symptom:** RunTest stops with `--chrome_endpoint selects an ad-hoc remote browser and needs --base_url as well`.
+
+**Cause:** `--chrome_endpoint` describes a one-off remote browser completely from the command line. The browser also needs the application URL as it sees it, and that is no longer taken from the configuration.
+
+**What to do:** Pass both, for example `--chrome_endpoint=http://127.0.0.1:9222 --base_url=http://<host-ip>/`. To use a remote browser without command-line addresses, add it to `BROWSER.DEFINITIONS` and select it with `--browser`.

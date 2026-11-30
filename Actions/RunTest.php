@@ -8,6 +8,7 @@ use axenox\BDT\Behat\Common\BehatCommandBuilder;
 use axenox\BDT\Behat\Common\GeneratedBehatConfig;
 use axenox\BDT\Behat\Common\LaneNaming;
 use axenox\BDT\Behat\Common\ProcessOutputDrain;
+use axenox\BDT\Behat\Common\RunConstraintPresenter;
 use axenox\BDT\Behat\Common\RunLifecycle;
 use axenox\BDT\Behat\Common\RunLogDigest;
 use axenox\BDT\Behat\Common\RunOptions;
@@ -20,6 +21,7 @@ use axenox\BDT\Behat\BrowserManagers\BrowserManagerInterface;
 use axenox\BDT\Behat\BrowserManagers\ChromeDevToolsHttpClient;
 use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
 use axenox\BDT\Behat\BrowserManagers\SupportsParallelLanesInterface;
+use axenox\BDT\Exceptions\RunConstraintException;
 use exface\Core\CommonLogic\UxonObject;
 use exface\Core\CommonLogic\AbstractActionDeferred;
 use exface\Core\CommonLogic\Actions\ServiceParameter;
@@ -86,9 +88,59 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
     private const DEFAULT_INTERACTIVE_USER_SLOTS = 10;
     private const USER_SLOT_LOCK_PREFIX = 'interactive_user_slot';
 
+    // Refusal of --browser together with --chrome_endpoint (see resolveRunInputs()).
+    private const BROWSER_WITH_ENDPOINT_MESSAGE = '--browser and --chrome_endpoint cannot be combined: --chrome_endpoint selects an ad-hoc remote browser. Use one of them.';
+
+    // Refusal of --chrome_endpoint without --base_url (see resolveRunInputs()).
+    private const ENDPOINT_WITHOUT_BASE_URL_MESSAGE = '--chrome_endpoint selects an ad-hoc remote browser and needs --base_url as well: the application URL as seen by that browser.';
+
     /**
-     * Immediate phase: resolve and validate every input up front, then hand the resolved values to
-     * the deferred phase as its call arguments.
+     * A constraint found in performImmediately(), handed to performDeferred() to be presented there.
+     *
+     * WHY: see performImmediately().
+     */
+    private ?RunConstraintException $deferredConstraint = null;
+
+    /**
+     * The lifecycle of the current run, kept so performDeferred() can name the run UID in a NOT RUN message.
+     */
+    private ?RunLifecycle $lifecycle = null;
+
+    /**
+     * Immediate phase: resolves and validates the inputs (see resolveRunInputs()) and hands them to the
+     * deferred phase as its call arguments.
+     *
+     * WHY A CONSTRAINT IS DEFERRED INSTEAD OF THROWN: this method runs inside handle(), before the message
+     * stream exists, so an exception here escapes to the facade - the web console renders it as a full stack
+     * trace although the answer (e.g. "no scope given") is one sentence. The simplest way to present it like
+     * every other constraint is to remember it and throw it as the first step of performDeferred(), where the
+     * single presentation point (RunConstraintPresenter) turns it into a NOT RUN message in the web console
+     * and re-throws it on the command line. The stream is drained right away by both facades, so nothing
+     * runs in between. Every other exception is still thrown here, immediately.
+     *
+     * WHY THE STATE IS CLEARED FIRST: the constraint and the lifecycle live on the action object, which may
+     * handle more than one task; a leftover from the previous task would be re-thrown or named here.
+     *
+     * {@inheritDoc}
+     * @see AbstractActionDeferred::performImmediately()
+     * @return mixed[] arguments for performDeferred(); empty when a constraint was deferred
+     */
+    protected function performImmediately(TaskInterface $task, DataTransactionInterface $transaction, ResultMessageStreamInterface $result): array
+    {
+        // Cleared so a reused action object never re-throws the previous task's deferred constraint.
+        $this->deferredConstraint = null;
+        // Cleared so a NOT RUN message of this task never names the previous task's run UID.
+        $this->lifecycle = null;
+        try {
+            return $this->resolveRunInputs($task);
+        } catch (RunConstraintException $e) {
+            $this->deferredConstraint = $e;
+            return [];
+        }
+    }
+
+    /**
+     * Resolves and validates every input up front and returns them as the arguments of performDeferred().
      *
      * WHY THIS RUNS IN performImmediately AND NOT IN THE GENERATOR: this action streams its output,
      * so its body must be deferred (AbstractActionDeferred wraps performDeferred() in the result's
@@ -115,40 +167,53 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
      * An explicit --chrome_path is validated only for a browser BDT launches: an attached browser
      * ignores it, and checking an unused local path would incorrectly block a remote run.
      *
-     * {@inheritDoc}
-     * @see AbstractActionDeferred::performImmediately()
-     * @return string[] arguments for performDeferred()
+     * WHY --browser IS RESOLVED HERE ALREADY: an unknown name, or --browser on an installation that still
+     * uses legacy keys, is refused at handle() time like every other input mistake, before anything is
+     * streamed or persisted. The deferred phase resolves the same name again from the same configuration.
+     *
+     * WHY --chrome_endpoint REQUIRES --base_url: the flag describes a one-off remote browser completely from
+     * the command line on every config path, so both addresses must be given; a missing one is refused here
+     * instead of failing late in the manager's validation.
+     *
+     * @return mixed[] arguments for performDeferred()
+     * @throws RunConstraintException if the request cannot be run as asked (see performImmediately())
      */
-    protected function performImmediately(TaskInterface $task, DataTransactionInterface $transaction, ResultMessageStreamInterface $result): array
+    private function resolveRunInputs(TaskInterface $task): array
     {
         // --- Run scope first: read the three pass-through selectors and refuse an unscoped run ---
-        // Without any of them Behat runs the ENTIRE test base with no filter - a run that takes
-        // hours, reports on features nobody asked about and hides the one the tester meant to check.
-        // The wording matches RunParallel's identical guard on purpose: both console-preset buttons
-        // sit next to each other on the feature-files page, so a tester who leaves all three inputs
-        // empty must get the same sentence whichever button was pressed.
+        // The guard and its wording are shared with RunParallel (RunScope::assertScopeGiven()).
         $suite       = RunOptions::read($task, RunOptions::SUITE) ?? '';
         $tags        = RunOptions::read($task, RunOptions::TAGS) ?? '';
         $feature     = RunOptions::read($task, RunOptions::FEATURE) ?? '';
 
-        if ($tags === '' && $feature === '' && $suite === '') {
-            throw new RuntimeException('Provide at least one of --tags, --feature or --suite; refusing to run the whole test base unscoped.');
-        }
+        RunScope::assertScopeGiven($tags, $feature, $suite);
         // An HTML-encoded selector would match nothing and end as a silent "nothing to run"; refuse it
         // here, at handle() time, with the cause named (shared with RunParallel).
         RunScope::assertNotHtmlEncoded($tags, $suite, $feature);
+        // --chrome_endpoint forces an ad-hoc remote browser, so a named browser next to it would be
+        // silently ignored - refused instead, before any other browser input is looked at.
+        $browserName = RunOptions::read($task, RunOptions::BROWSER);
+        $chromeEndpoint = RunOptions::read($task, RunOptions::CHROME_ENDPOINT) ?? '';
+        if ($browserName !== null && $chromeEndpoint !== '') {
+            throw new RunConstraintException(self::BROWSER_WITH_ENDPOINT_MESSAGE);
+        }
+        // --chrome_endpoint describes the whole ad-hoc browser on the command line, on every config path:
+        // the definitions path reads no configuration for it, and the legacy REMOTE.BASE_URL fallback would
+        // give the flag a second meaning. Without --base_url it would only fail late in validateConfig().
+        $baseUrl = RunOptions::read($task, RunOptions::BASE_URL) ?? '';
+        if ($chromeEndpoint !== '' && $baseUrl === '') {
+            throw new RunConstraintException(self::ENDPOINT_WITHOUT_BASE_URL_MESSAGE);
+        }
         // --- Resolve inputs ---
         // The base config comes first among the infrastructure inputs: it is read from the existing
         // root behat.yml (written by the caller's `Behat init`, which this action does not repeat), and
         // everything after it - port, run row, Chrome - depends on it. A missing file therefore fails
         // right here, at handle() time, with the instruction to run init. The browser options are
-        // CLI-only overrides here: the BrowserManagerFactory owns the app-config keys (BROWSER.MANAGER /
-        // BROWSER.MANAGER_CONFIG and the legacy ones), so there is one reader.
+        // CLI-only overrides here: the BrowserManagerFactory owns the app-config keys (BROWSER.DEFAULT /
+        // BROWSER.DEFINITIONS and the legacy ones), so there is one reader.
         $cwd = $this->getWorkbench()->getInstallationPath();
         $scope = new RunScope($this->getWorkbench());
         $behatConfig = $scope->resolveBehatConfig(RunOptions::read($task, RunOptions::BEHAT_CONFIG), $cwd);
-        $chromeEndpoint = RunOptions::read($task, RunOptions::CHROME_ENDPOINT) ?? '';
-        $baseUrl = RunOptions::read($task, RunOptions::BASE_URL) ?? '';
         $chromePath = RunOptions::read($task, RunOptions::CHROME_PATH) ?? '';
         if ($chromeEndpoint !== '') {
             $chromeEndpoint = ChromeDevToolsHttpClient::normalizeEndpoint($chromeEndpoint);
@@ -158,9 +223,9 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
             $baseUrl = ChromeDevToolsHttpClient::normalizeEndpoint($baseUrl) . '/';
             BehatCommandBuilder::quote($baseUrl, 'browser-facing base URL');
         }
-        if ($chromePath !== '' && $chromeEndpoint === '') {
-            $resolvedClass = BrowserManagerFactory::resolveClass($this->getWorkbench());
-            if (is_subclass_of($resolvedClass, SupportsParallelLanesInterface::class) && ! is_file($chromePath)) {
+        if ($chromeEndpoint === '' && ($chromePath !== '' || $browserName !== null)) {
+            $resolvedClass = BrowserManagerFactory::resolveClass($this->getWorkbench(), null, null, $browserName);
+            if ($chromePath !== '' && is_subclass_of($resolvedClass, SupportsParallelLanesInterface::class) && ! is_file($chromePath)) {
                 throw new RuntimeException('chrome_path is not a file: ' . $chromePath
                     . ' (must be chrome.exe, NOT GoogleChromePortable.exe - its single-instance lock breaks concurrent runs)');
             }
@@ -188,19 +253,61 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
             $tags,
             $feature,
             $suite,
-            [RunOptions::CHROME_ENDPOINT => $chromeEndpoint, RunOptions::BASE_URL => $baseUrl]
+            [RunOptions::CHROME_ENDPOINT => $chromeEndpoint, RunOptions::BASE_URL => $baseUrl, RunOptions::BROWSER => $browserName ?? '']
         );
 
         // These become the positional arguments of performDeferred() - order MUST match its
         // signature. The deferred generator only starts when the facade drains the result, so the
         // port/config/run work is still lazy; we merely resolved its inputs eagerly.
-        return [$cwd, $behatConfig, $chromePath, $suite, $tags, $feature, $chromeEndpoint, $baseUrl];
+        return [$cwd, $behatConfig, $chromePath, $suite, $tags, $feature, $chromeEndpoint, $baseUrl, $browserName];
     }
 
     /**
-     * Deferred phase: the streamed generator that owns the whole run - run row, expected counts,
-     * port, config, Behat, close-out - and yields Behat's output as it arrives. Invoked by
-     * AbstractActionDeferred with the array performImmediately() returned, only once the facade drains
+     * Deferred phase: runs the interactive run (runInteractive()) and presents a constraint as NOT RUN.
+     *
+     * WHY A WRAPPER: a constraint can surface at any point of the run - deferred from performImmediately(),
+     * from the browser selection, or as an empty scope after the run row exists (then wrapped with the run
+     * UID). Catching it once around the whole generator is the only place that sees all of them, and
+     * RunConstraintPresenter decides there whether it becomes a message (web console) or stays an exception
+     * (command line, non-zero exit code). Run-row semantics are untouched: an empty scope has already been
+     * finalized as failed by runInteractive() when it arrives here.
+     *
+     * WHY EVERY PARAMETER IS OPTIONAL: AbstractActionDeferred declares performDeferred() abstract,
+     * and PHP forbids an override from adding required parameters an abstract signature lacks. The
+     * real values always arrive (performImmediately() supplies all of them), so the defaults are never
+     * used in practice - they exist purely to satisfy that language constraint.
+     *
+     * {@inheritDoc}
+     * @see AbstractActionDeferred::performDeferred()
+     */
+    protected function performDeferred(
+        string $cwd = '',
+        string $behatConfig = '',
+        string $chromePath = '',
+        string $suite = '',
+        string $tags = '',
+        string $feature = '',
+        string $chromeEndpoint = '',
+        string $baseUrl = '',
+        ?string $browserName = null
+    ): \Generator {
+        try {
+            if ($this->deferredConstraint !== null) {
+                throw $this->deferredConstraint;
+            }
+            yield from $this->runInteractive($cwd, $behatConfig, $chromePath, $suite, $tags, $feature, $chromeEndpoint, $baseUrl, $browserName);
+        } catch (\Throwable $e) {
+            // Not a suppression: anything that is not a constraint, and every constraint on the command
+            // line, is re-thrown unchanged by the presenter.
+            $runUid = $this->lifecycle !== null ? $this->lifecycle->getRunUid() : null;
+            yield RunConstraintPresenter::presentForCurrentChannel($e, $runUid);
+        }
+    }
+
+    /**
+     * The streamed generator that owns the whole run - run row, expected counts,
+     * port, config, Behat, close-out - and yields Behat's output as it arrives. Driven by
+     * performDeferred() with the arguments performImmediately() returned, only once the facade drains
      * the result.
      *
      * It does NOT run `Behat init`: init is a setup step of its own that the caller runs beforehand
@@ -218,11 +325,6 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
      *  6. write the interactive config, carrying run_uid and lane_id;
      *  7. run Behat, teeing its output into the console stream and Logs/<run_uid>/interactive.log;
      *  8. finalize the row in the generator's finally, on EVERY exit path.
-     *
-     * WHY EVERY PARAMETER IS OPTIONAL: AbstractActionDeferred declares performDeferred() abstract,
-     * and PHP forbids an override from adding required parameters an abstract signature lacks. The
-     * real values always arrive (performImmediately() supplies all of them), so the defaults are never
-     * used in practice - they exist purely to satisfy that language constraint.
      *
      * WHY A GENERATOR DRIVING Symfony Process DIRECTLY: two requirements meet here. First, we
      * want LIVE output on the attended server console, which means yielding chunks as they are
@@ -246,18 +348,22 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
      * A manager that does not own its browser gets an endpoint reservation and ignores a local
      * executable path; passing it to that manager would cause a UXON mapping error.
      *
-     * {@inheritDoc}
-     * @see AbstractActionDeferred::performDeferred()
+     * WHY AN EMPTY SCOPE IS A RunConstraintException: nothing is broken, the request matched nothing. It is
+     * still recorded and finalized like every failure (error_message set, so the run status is failed), and
+     * performDeferred() decides how it is shown.
+     *
+     * @param string|null $browserName --browser value, NULL for BROWSER.DEFAULT
      */
-    protected function performDeferred(
-        string $cwd = '',
-        string $behatConfig = '',
-        string $chromePath = '',
-        string $suite = '',
-        string $tags = '',
-        string $feature = '',
-        string $chromeEndpoint = '',
-        string $baseUrl = ''
+    private function runInteractive(
+        string $cwd,
+        string $behatConfig,
+        string $chromePath,
+        string $suite,
+        string $tags,
+        string $feature,
+        string $chromeEndpoint,
+        string $baseUrl,
+        ?string $browserName
     ): \Generator {
         yield "===== BDT interactive run =====\n";
         if ($chromePath !== '' && $chromeEndpoint !== '') {
@@ -271,9 +377,12 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
         // refused such values in time; now the row is created first, so the same check must come first.
         BehatCommandBuilder::assertSelectorsSafe($tags, $feature, $suite);
         // The coordinator manager is created from app config plus the CLI values and never started
-        // for a local browser: it only tells this action WHAT kind of browser the run uses. A forced
-        // endpoint selects RemoteChromeManager even when BROWSER.MANAGER is local (the factory then
-        // skips the local base config). It is created BEFORE the run row for the same
+        // for a local browser: it only tells this action WHAT kind of browser the run uses. This is the one
+        // place the browser name is resolved for the run (--browser, else BROWSER.DEFAULT); the generated
+        // config hands exactly that name to the Behat child. A forced endpoint selects RemoteChromeManager
+        // as an ad-hoc browser: with definitions configured, the factory reads no definition at all (not
+        // even BROWSER.DEFAULT) and builds it from the CLI values alone. It is
+        // created BEFORE the run row for the same
         // reason RunParallel does it: a misconfigured browser must stop the run before a run record
         // exists that would have to be closed as failed.
         // WHY THE CLASS IS RESOLVED FIRST: --base_url is a setting of an attached browser, but for a
@@ -284,7 +393,8 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
         $resolvedClass = BrowserManagerFactory::resolveClass(
             $this->getWorkbench(),
             new UxonObject(self::buildCoordinatorOverrides(false, $chromeEndpoint, $baseUrl, $chromePath)),
-            $forcedClass
+            $forcedClass,
+            $browserName
         );
         $coordinator = BrowserManagerFactory::create(
             $this->getWorkbench(),
@@ -294,7 +404,8 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
                 $baseUrl,
                 $chromePath
             )),
-            $forcedClass
+            $forcedClass,
+            $browserName
         );
         // Capability, not class name, decides the flow: a manager that supports parallel lanes owns a
         // browser process (port, profile dir, sweeps); any other manager attaches to an external
@@ -327,15 +438,17 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
         }
         $userSlot = $slotReservation['slot'];
 
-        // The run row is this action's to own; Behat only attaches to it.
+        // The run row is this action's to own; Behat only attaches to it. Kept on the instance as well, so
+        // performDeferred() can name the run UID when it presents a constraint.
         $lifecycle = $this->createLifecycle();
+        $this->lifecycle = $lifecycle;
         try {
             $runUid = $lifecycle->open($scope->describeInvocation(
                 'axenox.BDT:RunTest',
                 $tags,
                 $feature,
                 $suite,
-                [RunOptions::CHROME_ENDPOINT => $chromeEndpoint, RunOptions::BASE_URL => $baseUrl]
+                [RunOptions::CHROME_ENDPOINT => $chromeEndpoint, RunOptions::BASE_URL => $baseUrl, RunOptions::BROWSER => $browserName ?? '']
             ));
         } catch (\Throwable $e) {
             // Not a suppression: re-thrown at once. The outer finally below does not exist yet, so the slot
@@ -369,9 +482,10 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
             // --- Step 4b: a scope that matches nothing is a FAILURE, decided before Behat starts. Behat
             // would exit 0 on it and the closing banner would say "all scenarios passed" for a run that
             // executed nothing - to an agent that reads as green. Thrown inside this try, so the close-out
-            // records it in error_message, finalizes the row and the caller gets it with the UID line. ---
+            // records it in error_message, finalizes the row and the caller gets it with the UID line. It is a
+            // constraint, so the web console shows it as a NOT RUN message (see performDeferred()). ---
             if (RunScope::isEmptyScope($expected)) {
-                throw new RuntimeException(RunScope::EMPTY_SCOPE_MESSAGE);
+                throw new RunConstraintException(RunScope::EMPTY_SCOPE_MESSAGE);
             }
 
             // --- Step 5: allocate a collision-free port from the INTERACTIVE band (late, on purpose) ---
@@ -388,7 +502,7 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
                     $behatConfig,
                     self::OVERRIDE_KEY_INTERACTIVE,
                     $coordinator->getPortBandInteractive(),
-                    'BROWSER.MANAGER_CONFIG port_band_interactive'
+                    BrowserManagerFactory::describeSetting($coordinator->getBrowserName(), 'port_band_interactive')
                 );
                 $reservation = $this->reserveFreePort($portStart, $portEnd);
                 $port = $reservation['port'];
@@ -682,8 +796,9 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
      *
      * WHY DECLARED EXPLICITLY: Symfony Console rejects unknown options. All of them are optional at
      * the CLI layer - behat_config resolves via option, then app-config, then the installation-root
-     * behat.yml (see resolveBehatConfig); chrome_path, chrome_endpoint and base_url are overrides of
-     * BROWSER.MANAGER_CONFIG and need not be given when it is complete; while suite/tags/feature are
+     * behat.yml (see resolveBehatConfig); chrome_path, chrome_endpoint and base_url are overrides of the
+     * selected browser's config in BROWSER.DEFINITIONS and need not be given when it is complete; browser
+     * selects that entry (BROWSER.DEFAULT when omitted); while suite/tags/feature are
      * genuine pass-throughs a tester may combine freely and are omitted from the Behat command when unset.
      * The endpoint and browser URL options let one run use a remote browser without changing the
      * server configuration.
@@ -699,16 +814,20 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
                 ->setDescription('Path to the base behat.yml the generated config imports; must be in the installation root. Falls back to app-config ' . RunScope::CFG_BEHAT_CONFIG . ', then to the installation-root behat.yml, when omitted. That file is written by `Behat init`, which must have been run before this action.')
                 ->setDefaultValue(''),
             (new ServiceParameter($this))
+                ->setName(RunOptions::BROWSER)
+                ->setDescription(RunOptions::BROWSER_DESCRIPTION)
+                ->setDefaultValue(''),
+            (new ServiceParameter($this))
                 ->setName(RunOptions::CHROME_PATH)
-                ->setDescription('Path to chrome.exe (NOT GoogleChromePortable.exe). Overrides "executable" of BROWSER.MANAGER_CONFIG for this run.')
+                ->setDescription('Path to chrome.exe (NOT GoogleChromePortable.exe). Overrides "executable" of the selected browser\'s config for this run.')
                 ->setDefaultValue(''),
             (new ServiceParameter($this))
                 ->setName(RunOptions::CHROME_ENDPOINT)
-                ->setDescription('CDP HTTP endpoint of externally managed Chrome. Forces the remote browser manager for this run and overrides "endpoint" of BROWSER.MANAGER_CONFIG.')
+                ->setDescription('CDP HTTP endpoint of an externally managed Chrome. Selects an ad-hoc remote browser for this run, built only from --chrome_endpoint and --base_url (both required; nothing is taken from the configuration). Cannot be combined with --browser.')
                 ->setDefaultValue(''),
             (new ServiceParameter($this))
                 ->setName(RunOptions::BASE_URL)
-                ->setDescription('Application URL for this run. For a remote browser it is the URL as seen by that browser and overrides "base_url" of BROWSER.MANAGER_CONFIG; for a local browser it overrides the base_url of the base behat.yml.')
+                ->setDescription('Application URL for this run. Required with --chrome_endpoint. For a remote browser it is the URL as seen by that browser and overrides "base_url" of the selected browser\'s config; for a local browser it overrides the base_url of the base behat.yml.')
                 ->setDefaultValue(''),
             (new ServiceParameter($this))
                 ->setName(RunOptions::SUITE)
@@ -743,7 +862,8 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
      * the port and the isolated profile dir (plus the executable only when --chrome_path was given);
      * for an external browser it is the endpoint and base_url, and only when they came from the CLI.
      * browser.manager is written only when the CLI forced a class (--chrome_endpoint); otherwise it
-     * stays null and the Behat child resolves BROWSER.MANAGER itself, so both processes always agree.
+     * stays null and the Behat child builds the browser named in browser.name - the one this action
+     * resolved - so both processes always agree.
      *
      * WHY THE api_url COMES FROM THE MANAGER CODE: LocalChromeManager::buildApiUrl() and the remote
      * manager's own endpoint are what the manager uses at run time. A hand-built string here is how the

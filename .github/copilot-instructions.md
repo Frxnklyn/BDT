@@ -91,10 +91,13 @@ Existing shared building blocks — use them instead of reimplementing:
 | App alias `axenox.BDT` (every `getApp()` call) | `BDTApp::APP_ALIAS` |
 | App-config keys read by more than one class (`TEST_USER.*`, `PARALLEL.WORKER_TIMEOUT_SECONDS`) | `BdtConfig` constants |
 | Per-process wall-clock timeout (absent = 1800 s, `<= 0` = disabled) | `BdtConfig::resolveWorkerTimeout()` |
-| CLI option names of RunTest / RunParallel (`tags`, `feature`, `suite`, `behat_config`, `chrome_path`, `chrome_endpoint`, `base_url`) | `RunOptions` constants |
+| CLI option names of RunTest / RunParallel (`tags`, `feature`, `suite`, `behat_config`, `browser`, `chrome_path`, `chrome_endpoint`, `base_url`) | `RunOptions` constants |
 | Reading an option from the task (trimmed, blank = absent) | `RunOptions::read()` |
 | Base config file name `behat.yml` | `BdtPaths::BEHAT_CONFIG_FILE_NAME` |
 | Base config, scope (feature/suite/tags), expected counts, empty-scope rule, recorded rerun command | `RunScope` |
+| "At least one of --tags/--feature/--suite" guard | `RunScope::assertScopeGiven()` |
+| A request that cannot be run as asked (no/empty scope, unusable `--browser`, no parallel lanes) vs. an error | throw `RunConstraintException`; present with `RunConstraintPresenter` |
+| Browser selection (`--browser`, `BROWSER.DEFAULT`, `BROWSER.DEFINITIONS`, legacy keys), browser name lists, setting names in messages | `BrowserManagerFactory` (`create()`, `resolveClass()`, `listBrowserNames()`, `listParallelBrowserNames()`, `describeSetting()`) |
 | Which characters a recorded rerun command may contain, bare vs. quoted | `RerunCommandPolicy` (`isAllowed()`, `isBareValue()`) |
 | Behat command line + shell quoting/validation of every interpolated value | `BehatCommandBuilder` |
 | Generated interactive / lane Behat config (extensions + YAML writer) | `GeneratedBehatConfig` |

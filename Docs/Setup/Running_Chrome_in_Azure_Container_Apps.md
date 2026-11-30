@@ -52,7 +52,8 @@ Application server: PHP / Behat / BDT -> private CDP endpoint -> Container App: 
   Cloud Shell connectivity alone does not establish App Service connectivity. See verification
   commands below, including the FQDN Host-header override for manual diagnostics.
 9. **Run a tagged test through the hostname.** Pass `--tags="@<TEST_TAG>"`, `--chrome_endpoint`
-  and the container-reachable `--base_url` as shown below. BDT and DMore handle Chrome's HTTP Host
+  and the container-reachable `--base_url` as shown below. `--base_url` is required with
+  `--chrome_endpoint`; neither is taken from the configuration. BDT and DMore handle Chrome's HTTP Host
   restriction automatically. Inspect results, screenshots and cleanup before
   expanding coverage. Remote parallel execution is not covered.
 
@@ -307,7 +308,8 @@ workaround does not repair the underlying source of a warning.
 
 ### Endpoint and application URL
 
-Use explicit command options to run without changing BDT configuration:
+Use explicit command options to run without changing BDT configuration. Both options are required:
+`--chrome_endpoint` without `--base_url` is refused, and neither value is taken from the configuration.
 
 ```text
 vendor/bin/action axenox.BDT:RunTest --tags="@<TEST_TAG>" --chrome_endpoint="http://<CONTAINER_APP_FQDN>:9222" --base_url="https://<APPLICATION_HOST>/<APPLICATION_BASE_PATH>/"
@@ -320,38 +322,62 @@ application served at the site root, omit that placeholder and use `https://<APP
 The application URL must be reachable **from inside Chrome**, and must not refer to the runner's
 `localhost`. A tag may select scenarios in more than one feature.
 
-For persistent defaults instead, merge these optional settings into the installation-level BDT
+For persistent settings instead, add the container as a named browser to the installation-level BDT
 configuration at `<INSTALLATION_ROOT>/config/axenox.BDT.config.json`. Do not overwrite the server's
-whole configuration with the local file:
+whole configuration with the local file. `BROWSER.DEFINITIONS` replaces the shipped list as a whole, so
+keep the local browser in it as well:
 
 ```json
 {
-  "BROWSER.MANAGER": "\\axenox\\BDT\\Behat\\BrowserManagers\\RemoteChromeManager",
-  "BROWSER.MANAGER_CONFIG": {
-    "endpoint": "http://<CONTAINER_APP_FQDN>:9222",
-    "base_url": "https://<APPLICATION_HOST>/<APPLICATION_BASE_PATH>/"
+  "BROWSER.DEFAULT": "local-chrome",
+  "BROWSER.DEFINITIONS": {
+    "local-chrome": {
+      "manager": "\\axenox\\BDT\\Behat\\BrowserManagers\\LocalChromeManager",
+      "config": {
+        "executable": "data\\axenox\\BDT\\GoogleChromePortable\\App\\Chrome-bin\\chrome.exe",
+        "port_band_interactive": "9201-9250",
+        "headless": true,
+        "port_band_scheduled": "9251-9300"
+      }
+    },
+    "azure-chrome": {
+      "manager": "\\axenox\\BDT\\Behat\\BrowserManagers\\RemoteChromeManager",
+      "config": {
+        "endpoint": "http://<CONTAINER_APP_FQDN>:9222",
+        "base_url": "https://<APPLICATION_HOST>/<APPLICATION_BASE_PATH>/"
+      }
+    }
   }
 }
 ```
 
-`BROWSER.MANAGER` selects the browser type and `BROWSER.MANAGER_CONFIG` holds the settings of that
-type; a remote browser accepts only `endpoint` and `base_url` (port bands or an executable are
-rejected as unknown settings). Explicit `--chrome_endpoint` and `--base_url` options override these
-values for one run - without changing the server configuration, so the command above keeps working
-unchanged. When `--chrome_endpoint` is given, BDT uses the remote browser even if `BROWSER.MANAGER`
-is a local one, and does not apply the local settings to it.
+Then select it per run:
+
+```text
+vendor/bin/action axenox.BDT:RunTest --tags="@<TEST_TAG>" --browser=azure-chrome
+```
+
+Set `BROWSER.DEFAULT` to `azure-chrome` if every run should use the container. In each entry `manager`
+selects the browser type and `config` holds the settings of that type; a remote browser accepts only
+`endpoint` and `base_url` (port bands or an executable are rejected as unknown settings). The explicit
+`--chrome_endpoint` and `--base_url` options keep working for one run without any definition - without
+changing the server configuration, so the first command above keeps working unchanged. When
+`--chrome_endpoint` is given, BDT uses an ad-hoc remote browser built only from the command options: it
+does not read `BROWSER.DEFAULT`, any entry of `BROWSER.DEFINITIONS` or the legacy `REMOTE.BASE_URL`, so
+`--base_url` is required with it and a broken entry there cannot block such a run.
+`--chrome_endpoint` cannot be combined with `--browser`.
 If `--chrome_path` is also supplied, it is ignored for the attached browser and the run output says so.
 
-> **Deprecated:** the former keys `REMOTE.CHROME_ENDPOINT` and `REMOTE.BASE_URL` still work in this
-> release when no installation or user layer selects `BROWSER.MANAGER` (or its effective value is
-> blank), but BDT logs a deprecation warning. Move them to
-> `endpoint` and `base_url` in `BROWSER.MANAGER_CONFIG`.
+> **Deprecated:** the former keys `REMOTE.CHROME_ENDPOINT`, `REMOTE.BASE_URL`, `BROWSER.MANAGER` and
+> `BROWSER.MANAGER_CONFIG` still work in this release when no installation or user layer sets
+> `BROWSER.DEFAULT` or `BROWSER.DEFINITIONS`, but BDT logs a deprecation warning and `--browser` is not
+> available. Move them into an entry of `BROWSER.DEFINITIONS` as shown above.
 
 To select a specific feature instead of a tag, replace `--tags` with `--feature="<FEATURE_PATH>"`.
 
 Use `RunTest`, not `RunParallel`: parallel runs need one browser per worker, which this setup does
-not provide. `RunParallel` stops immediately with "does not support parallel lanes" when the
-configured browser is a remote one.
+not provide. `RunParallel` stops before it starts anything with "The selected browser ... does not
+support parallel runs" when the selected browser is a remote one.
 
 ### Browser lifecycle state
 
@@ -436,9 +462,11 @@ remaining browser pages to verify reporting and run-owned page cleanup.
 | Browser unreachable after an idle period | `minReplicas` is still at its default of 0 and the app scaled to zero. |
 | Chrome starts but no endpoint is reachable | `--command` replaced the image entrypoint. Use `--args`, or start the command with `run.sh`. |
 | `ImagePullFail` with `UNAUTHORIZED` / "authentication required" | Attach the registry-pull identity to the app, grant it the appropriate pull role, and select that same identity for registry authentication. Seeing the image in the portal or Cloud Shell only proves the operator has access, not that the app can pull it. |
-| Browser cannot open the application | Container-side DNS, routing or certificate trust. Verify `base_url` (`BROWSER.MANAGER_CONFIG` or `--base_url`) is reachable from the container, not just from the application server. |
-| Run uses local Chrome or the wrong endpoint | An explicit `--chrome_endpoint` on the command overrides the configuration file. Changing the deployment does not change BDT settings. |
-| Run fails with `No setter method found for UXON property "..."` | `BROWSER.MANAGER_CONFIG` contains a setting the remote browser does not have (for example `executable` or `port_band_interactive`). Remove it. |
+| Browser cannot open the application | Container-side DNS, routing or certificate trust. Verify `base_url` (the `config` of the browser's entry in `BROWSER.DEFINITIONS`, or `--base_url`) is reachable from the container, not just from the application server. |
+| Run uses local Chrome or the wrong endpoint | An explicit `--chrome_endpoint` on the command replaces the configuration file for that run (it needs `--base_url` as well). Changing the deployment does not change BDT settings. |
+| Run stops with `--chrome_endpoint selects an ad-hoc remote browser and needs --base_url as well` | Add `--base_url` with the application URL as seen from the container; it is not taken from the configuration. |
+| Run fails with `No setter method found for UXON property "..."` | The `config` of the remote browser's entry in `BROWSER.DEFINITIONS` contains a setting the remote browser does not have (for example `executable` or `port_band_interactive`). Remove it. |
+| Run stops with `Unknown browser "..."` | The `--browser` name is not an entry of `BROWSER.DEFINITIONS`. Use one of the names the message lists. |
 
 ## Not covered
 

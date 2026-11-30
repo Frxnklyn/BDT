@@ -3,6 +3,7 @@ namespace axenox\BDT\Behat\Common;
 
 use axenox\BDT\BDTApp;
 use axenox\BDT\Behat\Common\Traits\FeaturePathResolverTrait;
+use axenox\BDT\Exceptions\RunConstraintException;
 use exface\Core\DataTypes\FilePathDataType;
 use exface\Core\Exceptions\RuntimeException;
 use exface\Core\Interfaces\WorkbenchInterface;
@@ -33,6 +34,9 @@ final class RunScope
     // Error recorded and thrown by both actions when the scope matches nothing. One text, so the run's
     // error_message and the exception the caller sees can never say different things.
     public const EMPTY_SCOPE_MESSAGE = 'No feature/scenario matched the requested scope/tags - nothing was run.';
+
+    // Refusal of a run without any scope selector, shared by both actions (see assertScopeGiven()).
+    public const NO_SCOPE_MESSAGE = 'Provide at least one of --tags, --feature or --suite; refusing to run the whole test base unscoped.';
 
     // How many broken feature files a parse-error message spells out, and how long each reason may be (bytes).
     private const PARSE_ERRORS_LISTED = 5;
@@ -274,6 +278,35 @@ final class RunScope
         $more = count($errors) - count($lines);
         return 'Feature files failed to parse (' . count($errors) . '): ' . implode('; ', $lines)
             . ($more > 0 ? '; ... and ' . $more . ' more' : '');
+    }
+
+    /**
+     * Refuses a run that names none of --tags, --feature or --suite.
+     *
+     * WHY: without any of them Behat runs the ENTIRE test base with no filter - a run that takes hours,
+     * reports on features nobody asked about and hides the one the caller meant to check. behat_config and
+     * the browser options are deliberately not part of the check: they are infrastructure, not run scope.
+     *
+     * WHY ONE METHOD FOR BOTH ACTIONS: RunTest and RunParallel each carried a copy of this guard and its
+     * text. Both console-preset buttons sit next to each other on the feature-files page, so a tester who
+     * leaves all three inputs empty must get the same sentence whichever button was pressed.
+     *
+     * WHY A CONSTRAINT: nothing is broken - the request cannot be run as asked. The web console shows it as
+     * a NOT RUN message; on the command line it still fails (see RunConstraintPresenter).
+     *
+     * @param string|null $tags    --tags value; NULL or '' means not given
+     * @param string|null $feature --feature value; NULL or '' means not given
+     * @param string|null $suite   --suite value; NULL or '' means not given
+     * @throws RunConstraintException if none of them is given
+     */
+    public static function assertScopeGiven(?string $tags, ?string $feature, ?string $suite): void
+    {
+        foreach ([$tags, $feature, $suite] as $value) {
+            if ($value !== null && $value !== '') {
+                return;
+            }
+        }
+        throw new RunConstraintException(self::NO_SCOPE_MESSAGE);
     }
 
     /**

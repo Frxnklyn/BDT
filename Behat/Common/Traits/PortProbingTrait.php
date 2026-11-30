@@ -55,7 +55,8 @@ trait PortProbingTrait
      * path's band) and falls back to the manager's configured band.
      *
      * WHY THE FALLBACK IS PASSED IN, NOT READ HERE: the bands now belong to the local browser manager's
-     * configuration (BROWSER.MANAGER_CONFIG); this trait must not know where that lives, and the
+     * configuration (the config of the selected entry of BROWSER.DEFINITIONS); this trait must not know
+     * where that lives, and the
      * precedence of the override file stays exactly as it was.
      *
      * The band is only a SEARCH WINDOW - real collision-safety comes from the runtime

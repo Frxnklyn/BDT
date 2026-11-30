@@ -2,7 +2,10 @@
 namespace axenox\BDT\Tests\PHPUnit\Unit\Common;
 
 use axenox\BDT\BDTApp;
+use axenox\BDT\Behat\Common\RerunCommandPolicy;
+use axenox\BDT\Behat\Common\RunOptions;
 use axenox\BDT\Behat\Common\RunScope;
+use axenox\BDT\Exceptions\RunConstraintException;
 use exface\Core\CommonLogic\Workbench;
 use exface\Core\Exceptions\RuntimeException;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -238,5 +241,43 @@ class RunScopeTest extends TestCase
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('is not inside suite "alpha"');
         $this->scope()->resolveScanRoots($this->root . DIRECTORY_SEPARATOR . 'behat.yml', $feature, 'alpha');
+    }
+
+    /**
+     * The guard both actions call: refuses when nothing is given, NULL and '' both meaning "not given", and
+     * as a constraint so the web console shows it as NOT RUN.
+     */
+    public function testScopeGuardRefusesARunWithoutTagsFeatureOrSuite(): void
+    {
+        foreach ([[null, null, null], ['', '', ''], [null, '', null]] as [$tags, $feature, $suite]) {
+            try {
+                RunScope::assertScopeGiven($tags, $feature, $suite);
+                $this->fail('An unscoped run must be refused.');
+            } catch (RunConstraintException $e) {
+                $this->assertSame(RunScope::NO_SCOPE_MESSAGE, $e->getMessage());
+            }
+        }
+    }
+
+    public function testScopeGuardAcceptsAnyOneSelector(): void
+    {
+        RunScope::assertScopeGiven('@a', null, null);
+        RunScope::assertScopeGiven('', 'x.feature', '');
+        RunScope::assertScopeGiven(null, null, 'suite');
+        $this->addToAssertionCount(1);
+    }
+
+    /**
+     * --browser is recorded only when it was given: a run on BROWSER.DEFAULT keeps its former command, and a
+     * valid name stays a bare value the rerun console accepts.
+     */
+    public function testBrowserIsRecordedOnlyWhenGiven(): void
+    {
+        $default = $this->scope()->describeInvocation('axenox.BDT:RunParallel', '@a', null, null, [RunOptions::BROWSER => '']);
+        $named = $this->scope()->describeInvocation('axenox.BDT:RunParallel', '@a', null, null, [RunOptions::BROWSER => 'azure-chrome']);
+
+        $this->assertSame('vendor/bin/action axenox.BDT:RunParallel --tags=@a', $default);
+        $this->assertSame('vendor/bin/action axenox.BDT:RunParallel --tags=@a --browser=azure-chrome', $named);
+        $this->assertTrue(RerunCommandPolicy::isAllowed($named));
     }
 }

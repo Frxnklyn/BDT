@@ -192,8 +192,11 @@ class DatabaseFormatter implements Formatter, TestRunObserverInterface
      * WHY THE HANDLE IS SET AFTER INITIALIZATION: lookups must never observe a partially initialized
      * formatter without its workbench or run binding, while dry runs remain safe because the lookup
      * explicitly rejects them.
+     *
+     * WHY $browserName IS LAST: it was added after the other arguments; appending keeps every existing
+     * service definition and test call valid. NULL means BROWSER.DEFAULT (a direct `vendor\bin\behat` run).
      */
-    public function __construct(WorkbenchInterface $workbench, ScreenshotProviderInterface $provider, EventDispatcherInterface $eventDispatcher, SuiteRegistry $suiteRegistry, ?string $browserManager = null, array $browserConfig = [], ?string $runUid = null, ?string $laneId = null)
+    public function __construct(WorkbenchInterface $workbench, ScreenshotProviderInterface $provider, EventDispatcherInterface $eventDispatcher, SuiteRegistry $suiteRegistry, ?string $browserManager = null, array $browserConfig = [], ?string $runUid = null, ?string $laneId = null, ?string $browserName = null)
     {
         self::$eventDispatcher = $eventDispatcher;
         self::$laneId = $laneId;
@@ -219,9 +222,11 @@ class DatabaseFormatter implements Formatter, TestRunObserverInterface
                     . 'merges into the base behat.yml so lane_id reaches the formatter.'
                 );
             }
-            // browser.manager / browser.config carry only per-run values and a forced class; the factory
-            // merges them over BROWSER.MANAGER / BROWSER.MANAGER_CONFIG and lets an unknown key fail loudly.
-            BrowserManagerFactory::initInstance($workbench, new UxonObject($browserConfig), $browserManager);
+            // browser.name / browser.manager / browser.config carry the browser the coordinator resolved, a
+            // forced class and only per-run values; the factory merges them over that BROWSER.DEFINITIONS entry
+            // (or BROWSER.DEFAULT when no name was given) and lets an unknown key fail loudly. A forced class
+            // (--chrome_endpoint) is an ad-hoc browser built from browser.config alone, without any entry.
+            BrowserManagerFactory::initInstance($workbench, new UxonObject($browserConfig), $browserManager, $browserName);
             // Announce the resolved run configuration up front so this process's log opens with a
             // clear expectation: which mode it runs in (attach-mode worker vs. single process),
             // whether its Chrome will be visible or headless, and whether a debugger is attached.

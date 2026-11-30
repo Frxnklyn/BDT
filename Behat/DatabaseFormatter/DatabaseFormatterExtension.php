@@ -39,11 +39,13 @@ class DatabaseFormatterExtension implements Extension
     /**
      * Declares the `browser` settings node and, for one more release, the legacy `chrome` node.
      *
-     * WHY BOTH: `browser` mirrors the app-config pair BROWSER.MANAGER / BROWSER.MANAGER_CONFIG - `manager`
-     * selects the class and `config` holds only per-run values the generated Behat configs inject (port,
-     * profile dir, CLI overrides). `config` is a free-form node because its valid keys are defined by the
-     * selected manager class, which rejects unknown ones itself. The `chrome` node stays accepted so
-     * existing hand-written behat.yml files keep working; see resolveBrowserSettings().
+     * WHY BOTH: `browser` mirrors one entry of the app-config key BROWSER.DEFINITIONS - `name` is the entry
+     * the coordinator resolved (NULL means BROWSER.DEFAULT, e.g. for a direct `vendor\bin\behat` run),
+     * `manager` forces a class only when the CLI forced one (--chrome_endpoint), and `config` holds only
+     * per-run values the generated Behat configs inject (port, profile dir, CLI overrides). `config` is a
+     * free-form node because its valid keys are defined by the selected manager class, which rejects
+     * unknown ones itself. The `chrome` node stays accepted so existing hand-written behat.yml files keep
+     * working; see resolveBrowserSettings().
      */
     public function configure(ArrayNodeDefinition $builder) {
         $builder
@@ -51,6 +53,7 @@ class DatabaseFormatterExtension implements Extension
             ->arrayNode('browser')
             ->children()
             ->scalarNode('manager')->defaultNull()->end()
+            ->scalarNode('name')->defaultNull()->end()
             ->variableNode('config')->defaultValue([])->end()
             ->end()
             ->end()
@@ -78,15 +81,20 @@ class DatabaseFormatterExtension implements Extension
      *
      * Rules: `browser` wins when both nodes carry settings (a warning says the `chrome` node is ignored).
      * Otherwise `chrome` maps to browser.config with empty values dropped, and a non-empty chrome.endpoint
-     * selects RemoteChromeManager, exactly as the old endpoint heuristic did.
+     * selects RemoteChromeManager, exactly as the old endpoint heuristic did. browser.name is passed through
+     * unchanged in every case: the `chrome` node cannot express a name, and the name does not count as
+     * "browser node present", so the legacy mapping stays exactly as it was.
      *
      * @param array $config The processed extension configuration
-     * @return array{0: ?string, 1: array, 2: string[]} Manager class (or NULL), manager config and log messages
+     * @return array{0: ?string, 1: array, 2: string[], 3: ?string} Manager class (or NULL), manager config,
+     *         log messages and browser name (or NULL for BROWSER.DEFAULT)
      */
     public static function resolveBrowserSettings(array $config): array
     {
         $manager = $config['browser']['manager'] ?? null;
         $manager = ($manager === null || $manager === '') ? null : (string) $manager;
+        $name = $config['browser']['name'] ?? null;
+        $name = ($name === null || $name === '') ? null : (string) $name;
         $browserConfig = $config['browser']['config'] ?? [];
         $browserConfig = is_array($browserConfig) ? $browserConfig : [];
         $chrome = array_filter(
@@ -94,14 +102,14 @@ class DatabaseFormatterExtension implements Extension
             static fn($value) => $value !== null && $value !== ''
         );
         if ($chrome === []) {
-            return [$manager, $browserConfig, []];
+            return [$manager, $browserConfig, [], $name];
         }
 
         if ($manager !== null || $browserConfig !== []) {
             return [$manager, $browserConfig, [
                 'The DatabaseFormatterExtension "chrome" node is ignored because the "browser" node is present. '
                 . 'Remove the deprecated "chrome" node.'
-            ]];
+            ], $name];
         }
         return [
             isset($chrome['endpoint']) ? RemoteChromeManager::class : null,
@@ -109,13 +117,23 @@ class DatabaseFormatterExtension implements Extension
             [
                 'DEPRECATED: the DatabaseFormatterExtension "chrome" node is mapped to "browser: config". '
                 . 'Move the settings to the "browser" node (manager, config); the "chrome" node will be removed in a future release.'
-            ]
+            ],
+            $name
         ];
     }
 
+    /**
+     * Registers the formatter with the resolved browser settings and boots its workbench.
+     *
+     * WHY THE BROWSER NAME IS PASSED ON: the formatter builds the process-wide browser manager, and it must
+     * use the BROWSER.DEFINITIONS entry the coordinator resolved (browser.name), not re-decide it.
+     *
+     * {@inheritDoc}
+     * @see Extension::load()
+     */
     public function load(ContainerBuilder $container, array $config)
     {
-        [$browserManager, $browserConfig, $browserMessages] = self::resolveBrowserSettings($config);
+        [$browserManager, $browserConfig, $browserMessages, $browserName] = self::resolveBrowserSettings($config);
         // Register the formatter as a service
         $definition = new Definition(DatabaseFormatter::class, [
             new Reference('database_formatter.workbench'),
@@ -125,7 +143,8 @@ class DatabaseFormatterExtension implements Extension
             $browserManager,
             $browserConfig,
             $config['run_uid'] ?? null,
-            $config['lane_id'] ?? null
+            $config['lane_id'] ?? null,
+            $browserName
         ]);
 
         $definition->addTag('output.formatter');

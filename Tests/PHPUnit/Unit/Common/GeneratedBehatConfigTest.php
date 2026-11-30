@@ -26,8 +26,9 @@ class GeneratedBehatConfigTest extends TestCase
     /**
      * Supplies real managers with isolated configuration without starting a browser.
      *
-     * The workbench is a real, unstarted one; the manager settings are set in memory on its BDT app config,
-     * which replaces whatever the machine running the test has configured.
+     * The workbench is a real, unstarted one; the browser definitions are set in memory on its BDT app config,
+     * which replaces whatever the machine running the test has configured: a local default "local-chrome"
+     * and an attached "azure-chrome".
      */
     private function workbench(): WorkbenchInterface
     {
@@ -36,8 +37,14 @@ class GeneratedBehatConfigTest extends TestCase
             'DEBUG.LIVE_CLASS_AUTOLOADER' => false
         ]);
         $config = $workbench->getApp(BDTApp::APP_ALIAS)->getConfig();
-        $config->setOption('BROWSER.MANAGER', LocalChromeManager::class);
-        $config->setOption('BROWSER.MANAGER_CONFIG', ['executable' => 'base\\chrome.exe']);
+        $config->setOption('BROWSER.DEFAULT', 'local-chrome');
+        $config->setOption('BROWSER.DEFINITIONS', [
+            'local-chrome' => ['manager' => LocalChromeManager::class, 'config' => ['executable' => 'base\\chrome.exe']],
+            'azure-chrome' => [
+                'manager' => RemoteChromeManager::class,
+                'config' => ['endpoint' => 'http://localhost:9405/', 'base_url' => 'http://localhost/exface/exface']
+            ]
+        ]);
         return $workbench;
     }
 
@@ -50,7 +57,8 @@ class GeneratedBehatConfigTest extends TestCase
     }
 
     /**
-     * Exercises remote URL normalization without contacting an endpoint.
+     * Exercises remote URL normalization without contacting an endpoint: an ad-hoc browser forced from the
+     * CLI (--chrome_endpoint), which is not a named definition.
      */
     private function remote(): RemoteChromeManager
     {
@@ -59,6 +67,14 @@ class GeneratedBehatConfigTest extends TestCase
             new UxonObject(['endpoint' => 'http://localhost:9405/', 'base_url' => 'http://localhost/exface/exface']),
             RemoteChromeManager::class
         );
+    }
+
+    /**
+     * An attached browser selected by name (--browser azure-chrome).
+     */
+    private function namedRemote(): RemoteChromeManager
+    {
+        return BrowserManagerFactory::create($this->workbench(), null, null, 'azure-chrome');
     }
 
     /**
@@ -74,7 +90,11 @@ class GeneratedBehatConfigTest extends TestCase
                 'base_url' => 'http://app/'
             ],
             self::FORMATTER => [
-                'browser' => ['manager' => null, 'config' => ['port' => 9201, 'user_data_dir' => 'profile\\interactive9201']]
+                'browser' => [
+                    'manager' => null,
+                    'name' => 'local-chrome',
+                    'config' => ['port' => 9201, 'user_data_dir' => 'profile\\interactive9201']
+                ]
             ]
         ], $extensions);
     }
@@ -106,6 +126,7 @@ class GeneratedBehatConfigTest extends TestCase
         $this->assertSame(
             [
                 'manager' => RemoteChromeManager::class,
+                'name' => null,
                 'config' => ['endpoint' => 'http://localhost:9405', 'base_url' => 'http://localhost/exface/exface']
             ],
             $extensions[self::FORMATTER]['browser']
@@ -115,13 +136,14 @@ class GeneratedBehatConfigTest extends TestCase
     }
 
     /**
-     * Avoids copying configured remote settings into overrides that belong to the child factory.
+     * A configured attached browser: no CLI values are copied, the class is left to the child, and the
+     * child gets the name of the definition the coordinator resolved instead of re-deciding it.
      */
-    public function testAttachedBrowserFromConfigWritesNoCliValuesAndLeavesTheClassToTheChild(): void
+    public function testAttachedBrowserFromConfigWritesNoCliValuesAndHandsTheNameToTheChild(): void
     {
-        $extensions = GeneratedBehatConfig::buildExtensions($this->remote(), 0, '');
+        $extensions = GeneratedBehatConfig::buildExtensions($this->namedRemote(), 0, '');
 
-        $this->assertSame(['manager' => null, 'config' => []], $extensions[self::FORMATTER]['browser']);
+        $this->assertSame(['manager' => null, 'name' => 'azure-chrome', 'config' => []], $extensions[self::FORMATTER]['browser']);
         $this->assertSame('http://localhost/exface/exface/', $extensions[self::MINK]['base_url']);
     }
 
@@ -146,7 +168,7 @@ class GeneratedBehatConfigTest extends TestCase
                     'sessions' => ['CHROME_DEBUG_API' => ['chrome' => ['api_url' => 'http://127.0.0.1:9252']]]
                 ],
                 DatabaseFormatterExtension::class => [
-                    'browser' => ['manager' => null, 'config' => $browserConfig],
+                    'browser' => ['manager' => null, 'name' => 'local-chrome', 'config' => $browserConfig],
                     'run_uid' => 'run-uid',
                     'lane_id' => 'run-uid_lane2'
                 ]

@@ -189,7 +189,7 @@ class RunTestUserSlotTest extends TestCase
      * Drives the deferred phase of a tags-only run against an attached browser until it throws.
      *
      * WHY AN ATTACHED BROWSER SELECTED BY THE CLI ENDPOINT: it needs no executable or port band, and the CLI
-     * value selects the manager class whatever BROWSER.MANAGER says on this machine, so the run reaches the
+     * value selects the manager class whatever browser this machine configures as BROWSER.DEFAULT, so the run reaches the
      * slot reservation with nothing but the arguments.
      */
     private function runUntilItThrows(int $slots, ?\Throwable $rowFailure = null): \Throwable

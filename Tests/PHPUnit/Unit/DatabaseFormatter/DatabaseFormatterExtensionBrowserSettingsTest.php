@@ -4,6 +4,8 @@ namespace axenox\BDT\Tests\PHPUnit\Unit\DatabaseFormatter;
 use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
 use axenox\BDT\Behat\DatabaseFormatter\DatabaseFormatterExtension;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Config\Definition\Builder\TreeBuilder;
+use Symfony\Component\Config\Definition\Processor;
 
 /**
  * Covers the mapping of the deprecated `chrome` node onto the `browser` node.
@@ -16,7 +18,43 @@ class DatabaseFormatterExtensionBrowserSettingsTest extends TestCase
 {
     public function testWithoutAnyNodeNothingIsSelectedAndNoMessageIsReturned(): void
     {
-        $this->assertSame([null, [], []], DatabaseFormatterExtension::resolveBrowserSettings([]));
+        $this->assertSame([null, [], [], null], DatabaseFormatterExtension::resolveBrowserSettings([]));
+    }
+
+    /**
+     * The generated configs write browser.name; Behat must accept the key and default it to NULL
+     * (a direct `vendor\bin\behat` run without a generated config then uses BROWSER.DEFAULT).
+     */
+    public function testBrowserNodeAcceptsANameThatDefaultsToNull(): void
+    {
+        $tree = new TreeBuilder('database_formatter');
+        (new DatabaseFormatterExtension())->configure($tree->getRootNode());
+        $processor = new Processor();
+
+        $named = $processor->process($tree->buildTree(), [['browser' => ['name' => 'azure-chrome', 'config' => []]]]);
+        $unnamed = $processor->process($tree->buildTree(), [['browser' => ['config' => ['port' => 9301]]]]);
+
+        $this->assertSame('azure-chrome', $named['browser']['name']);
+        $this->assertNull($unnamed['browser']['name']);
+    }
+
+    /**
+     * The name is handed on unchanged and does not make the browser node count as "present" for the legacy
+     * chrome-node mapping.
+     */
+    public function testBrowserNameIsPassedThroughWithoutChangingTheChromeNodeMapping(): void
+    {
+        [, , , $name] = DatabaseFormatterExtension::resolveBrowserSettings(['browser' => ['name' => 'azure-chrome', 'config' => []]]);
+        [$manager, $config, $messages, $mappedName] = DatabaseFormatterExtension::resolveBrowserSettings([
+            'browser' => ['manager' => null, 'name' => 'local-chrome', 'config' => []],
+            'chrome' => ['port' => '9301']
+        ]);
+
+        $this->assertSame('azure-chrome', $name);
+        $this->assertNull($manager);
+        $this->assertSame(['port' => '9301'], $config);
+        $this->assertStringContainsString('DEPRECATED', $messages[0]);
+        $this->assertSame('local-chrome', $mappedName);
     }
 
     public function testBrowserNodeIsPassedThroughUnchanged(): void
@@ -81,7 +119,7 @@ class DatabaseFormatterExtensionBrowserSettingsTest extends TestCase
     public function testChromeNodeWithOnlyEmptyValuesIsNotTreatedAsPresent(): void
     {
         $this->assertSame(
-            [null, ['port' => 9301], []],
+            [null, ['port' => 9301], [], null],
             DatabaseFormatterExtension::resolveBrowserSettings([
                 'browser' => ['manager' => null, 'config' => ['port' => 9301]],
                 'chrome' => ['port' => null, 'endpoint' => null]

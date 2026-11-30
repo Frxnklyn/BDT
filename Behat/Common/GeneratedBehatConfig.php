@@ -22,6 +22,11 @@ final class GeneratedBehatConfig
      * base_url stays inherited unless overridden. Attached browsers receive CLI endpoint/base_url
      * overrides only, while Mink always uses the manager's application URL.
      *
+     * WHY browser.name IS ALWAYS WRITTEN: the coordinator resolved the browser (--browser or
+     * BROWSER.DEFAULT) once; the child must build its manager from exactly that definition and never
+     * re-decide it. NULL (legacy configuration, or a class forced by --chrome_endpoint) lets the child
+     * resolve it the same way the coordinator did.
+     *
      * @return array<string,mixed>
      */
     public static function buildExtensions(
@@ -60,6 +65,7 @@ final class GeneratedBehatConfig
                 $formatterExtension => [
                     'browser' => [
                         'manager' => $chromeEndpoint !== '' ? RemoteChromeManager::class : null,
+                        'name' => $coordinator->getBrowserName(),
                         'config' => $browserConfig
                     ]
                 ]
@@ -77,7 +83,7 @@ final class GeneratedBehatConfig
                     'sessions' => ['CHROME_DEBUG_API' => ['chrome' => ['api_url' => LocalChromeManager::buildApiUrl($port)]]]
                 ],
                 $formatterExtension => [
-                    'browser' => ['manager' => null, 'config' => $browserConfig]
+                    'browser' => ['manager' => null, 'name' => $coordinator->getBrowserName(), 'config' => $browserConfig]
                 ]
             ];
             if ($baseUrl !== '') {

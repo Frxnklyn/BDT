@@ -7,6 +7,8 @@ use axenox\BDT\Behat\BrowserManagers\BrowserManagerFactory;
 use axenox\BDT\Behat\BrowserManagers\LocalChromeManager;
 use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
 use axenox\BDT\Behat\Common\GeneratedBehatConfig;
+use axenox\BDT\Behat\Common\RunScope;
+use axenox\BDT\Exceptions\RunConstraintException;
 use exface\Core\CommonLogic\UxonObject;
 use exface\Core\CommonLogic\Workbench;
 use exface\Core\Exceptions\UxonMapError;
@@ -15,6 +17,7 @@ use exface\Core\Interfaces\DataSources\DataTransactionInterface;
 use exface\Core\Interfaces\Tasks\ResultMessageStreamInterface;
 use exface\Core\Interfaces\Tasks\TaskInterface;
 use exface\Core\Interfaces\WorkbenchInterface;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -92,17 +95,14 @@ class RunTestInteractiveConfigTest extends TestCase
     /**
      * A real workbench whose BDT app config carries the given browser settings, in memory only.
      *
-     * The default selects a locally launched browser, so a test does not depend on which BROWSER.MANAGER the
+     * The default selects a locally launched browser, so a test does not depend on which browsers the
      * machine running it has configured.
      *
      * @param array<string,mixed> $options App config options to override
      */
     private function workbench(array $options = []): WorkbenchInterface
     {
-        $options = $options ?: [
-            'BROWSER.MANAGER' => LocalChromeManager::class,
-            'BROWSER.MANAGER_CONFIG' => ['executable' => 'base\\chrome.exe']
-        ];
+        $options = $options ?: $this->localBrowser();
         $workbench = self::newWorkbench();
         $config = $workbench->getApp(BDTApp::APP_ALIAS)->getConfig();
         foreach ($options as $key => $value) {
@@ -111,6 +111,35 @@ class RunTestInteractiveConfigTest extends TestCase
         // The shipped value may be overridden by the installation; an empty one means "root behat.yml".
         $config->setOption('PARALLEL.BEHAT_CONFIG', '');
         return $workbench;
+    }
+
+    /**
+     * Browser settings with one local default browser "local-chrome".
+     */
+    private function localBrowser(string $executable = 'base\\chrome.exe'): array
+    {
+        return [
+            'BROWSER.DEFAULT' => 'local-chrome',
+            'BROWSER.DEFINITIONS' => [
+                'local-chrome' => ['manager' => LocalChromeManager::class, 'config' => ['executable' => $executable]]
+            ]
+        ];
+    }
+
+    /**
+     * Browser settings with one attached default browser "azure-chrome".
+     */
+    private function remoteBrowser(): array
+    {
+        return [
+            'BROWSER.DEFAULT' => 'azure-chrome',
+            'BROWSER.DEFINITIONS' => [
+                'azure-chrome' => [
+                    'manager' => RemoteChromeManager::class,
+                    'config' => ['endpoint' => 'http://localhost:9405', 'base_url' => 'http://app/']
+                ]
+            ]
+        ];
     }
 
     /**
@@ -169,10 +198,7 @@ class RunTestInteractiveConfigTest extends TestCase
     {
         $overrides = RunTest::buildCoordinatorOverrides(true, 'http://localhost:9405', 'http://app/', 'missing\\chrome.exe');
         $this->assertSame(['endpoint' => 'http://localhost:9405', 'base_url' => 'http://app/'], $overrides);
-        $workbench = $this->workbench([
-            'BROWSER.MANAGER' => LocalChromeManager::class,
-            'BROWSER.MANAGER_CONFIG' => ['executable' => 'configured\\chrome.exe']
-        ]);
+        $workbench = $this->workbench($this->localBrowser('configured\\chrome.exe'));
         $manager = BrowserManagerFactory::create($workbench, new UxonObject($overrides), RemoteChromeManager::class);
         $this->assertInstanceOf(RemoteChromeManager::class, $manager);
         $extensions = GeneratedBehatConfig::buildExtensions($manager, 0, '', 'missing\\chrome.exe', 'http://localhost:9405', 'http://app/');
@@ -200,7 +226,8 @@ class RunTestInteractiveConfigTest extends TestCase
             'tags' => '@test_7',
             'behat_config' => $this->behatConfig,
             'chrome_path' => 'missing\\chrome.exe',
-            'chrome_endpoint' => 'http://localhost:9405'
+            'chrome_endpoint' => 'http://localhost:9405',
+            'base_url' => 'http://app/'
         ]);
         $this->assertSame('missing\\chrome.exe', $arguments[2]);
         $this->assertSame('http://localhost:9405', $arguments[6]);
@@ -211,7 +238,7 @@ class RunTestInteractiveConfigTest extends TestCase
      */
     public function testConfiguredRemoteIgnoresMissingChromePathDuringImmediateValidation(): void
     {
-        $workbench = $this->workbench(['BROWSER.MANAGER' => RemoteChromeManager::class]);
+        $workbench = $this->workbench($this->remoteBrowser());
         $arguments = $this->validateInputs($workbench, [
             'tags' => '@test_7',
             'behat_config' => $this->behatConfig,
@@ -274,7 +301,8 @@ class RunTestInteractiveConfigTest extends TestCase
         $this->validateInputs($this->workbench(), [
             'tags' => '@test_7',
             'behat_config' => $this->behatConfig,
-            'chrome_endpoint' => 'http://localhost:9405/a;b'
+            'chrome_endpoint' => 'http://localhost:9405/a;b',
+            'base_url' => 'http://app/'
         ]);
     }
 
@@ -298,10 +326,7 @@ class RunTestInteractiveConfigTest extends TestCase
      */
     public function testConfiguredRemoteReportsIgnoredChromePathInRunOutput(): void
     {
-        $workbench = $this->workbench([
-            'BROWSER.MANAGER' => RemoteChromeManager::class,
-            'BROWSER.MANAGER_CONFIG' => ['endpoint' => 'http://localhost:9405', 'base_url' => 'http://app/']
-        ]);
+        $workbench = $this->workbench($this->remoteBrowser());
         $action = $this->action($workbench);
         $method = new \ReflectionMethod(RunTest::class, 'performDeferred');
         $method->setAccessible(true);
@@ -324,6 +349,183 @@ class RunTestInteractiveConfigTest extends TestCase
         $overrides = RunTest::buildCoordinatorOverrides(false, '', 'http://app/', '');
 
         $this->assertInstanceOf(LocalChromeManager::class, BrowserManagerFactory::create($this->workbench(), new UxonObject($overrides)));
+    }
+
+    // --- constraints raised while the inputs are resolved ---
+
+    /**
+     * Runs both phases on ONE action instance, as the facades do, and returns the first exception the
+     * deferred phase throws (PHPUnit runs on the command line, so a constraint must escape).
+     *
+     * @return array{0: mixed[], 1: ?\Throwable, 2: string[]} Immediate-phase result, deferred exception, streamed chunks
+     */
+    private function runBothPhases(WorkbenchInterface $workbench, array $parameters): array
+    {
+        $action = $this->action($workbench);
+        $task = $this->createStub(TaskInterface::class);
+        $task->method('hasParameter')->willReturnCallback(fn($name) => array_key_exists($name, $parameters));
+        $task->method('getParameter')->willReturnCallback(fn($name) => $parameters[$name] ?? null);
+        $immediate = new \ReflectionMethod(RunTest::class, 'performImmediately');
+        $arguments = $immediate->invoke(
+            $action,
+            $task,
+            $this->createStub(DataTransactionInterface::class),
+            $this->createStub(ResultMessageStreamInterface::class)
+        );
+        $chunks = [];
+        $error = null;
+        try {
+            foreach ((new \ReflectionMethod(RunTest::class, 'performDeferred'))->invoke($action, ...$arguments) as $chunk) {
+                $chunks[] = $chunk;
+            }
+        } catch (\Throwable $e) {
+            $error = $e;
+        }
+        return [$arguments, $error, $chunks];
+    }
+
+    /**
+     * The shared scope guard runs before the stream exists; its constraint is handed to the deferred phase,
+     * which on the command line throws it before anything is streamed.
+     */
+    public function testMissingScopeIsDeferredToTheStreamAndThrownThereOnTheCommandLine(): void
+    {
+        [$arguments, $error, $chunks] = $this->runBothPhases($this->workbench(), ['behat_config' => $this->behatConfig]);
+
+        $this->assertSame([], $arguments);
+        $this->assertInstanceOf(RunConstraintException::class, $error);
+        $this->assertSame(RunScope::NO_SCOPE_MESSAGE, $error->getMessage());
+        $this->assertSame([], $chunks);
+    }
+
+    public function testBrowserTogetherWithChromeEndpointIsAConstraint(): void
+    {
+        [, $error] = $this->runBothPhases($this->workbench(), [
+            'tags' => '@test_7',
+            'behat_config' => $this->behatConfig,
+            'browser' => 'local-chrome',
+            'chrome_endpoint' => 'http://localhost:9405'
+        ]);
+
+        $this->assertInstanceOf(RunConstraintException::class, $error);
+        $this->assertStringStartsWith('--browser and --chrome_endpoint cannot be combined', $error->getMessage());
+    }
+
+    /**
+     * --chrome_endpoint without --base_url is refused on every config path, before anything is streamed:
+     * the definitions path reads no configuration for it, and a legacy REMOTE.BASE_URL must not be used either.
+     */
+    #[DataProvider('endpointConfigs')]
+    public function testChromeEndpointWithoutBaseUrlIsAConstraint(string $configKind): void
+    {
+        $options = $configKind === 'legacy'
+            ? ['REMOTE.CHROME_ENDPOINT' => 'http://legacy:9222', 'REMOTE.BASE_URL' => 'http://legacy-app/']
+            : $this->localBrowser();
+        [$arguments, $error, $chunks] = $this->runBothPhases($this->workbench($options), [
+            'tags' => '@test_7',
+            'behat_config' => $this->behatConfig,
+            'chrome_endpoint' => 'http://localhost:9405'
+        ]);
+
+        $this->assertSame([], $arguments);
+        $this->assertInstanceOf(RunConstraintException::class, $error);
+        $this->assertSame(
+            '--chrome_endpoint selects an ad-hoc remote browser and needs --base_url as well: the application URL as seen by that browser.',
+            $error->getMessage()
+        );
+        $this->assertSame([], $chunks);
+    }
+
+    /**
+     * Both address options together pass the check, on both config paths.
+     */
+    #[DataProvider('endpointConfigs')]
+    public function testChromeEndpointWithBaseUrlIsAccepted(string $configKind): void
+    {
+        $options = $configKind === 'legacy'
+            ? ['REMOTE.CHROME_ENDPOINT' => 'http://legacy:9222', 'REMOTE.BASE_URL' => 'http://legacy-app/']
+            : $this->localBrowser();
+        $arguments = $this->validateInputs($this->workbench($options), [
+            'tags' => '@test_7',
+            'behat_config' => $this->behatConfig,
+            'chrome_endpoint' => 'http://localhost:9405',
+            'base_url' => 'http://app/'
+        ]);
+
+        $this->assertSame('http://localhost:9405', $arguments[6]);
+        $this->assertSame('http://app/', $arguments[7]);
+    }
+
+    /**
+     * The definitions path and a legacy REMOTE.* configuration.
+     */
+    public static function endpointConfigs(): array
+    {
+        return ['definitions' => ['definitions'], 'legacy REMOTE.*' => ['legacy']];
+    }
+
+    /**
+     * An unknown --browser is refused at handle() time, before anything is streamed or persisted.
+     */
+    public function testUnknownBrowserIsAConstraintBeforeAnythingIsStreamed(): void
+    {
+        [$arguments, $error, $chunks] = $this->runBothPhases($this->workbench(), [
+            'tags' => '@test_7',
+            'behat_config' => $this->behatConfig,
+            'browser' => 'nope'
+        ]);
+
+        $this->assertSame([], $arguments);
+        $this->assertInstanceOf(RunConstraintException::class, $error);
+        $this->assertStringStartsWith('Unknown browser "nope". Configured browsers: local-chrome', $error->getMessage());
+        $this->assertSame([], $chunks);
+    }
+
+    /**
+     * A known --browser is handed to the deferred phase; the default leaves the argument NULL.
+     */
+    public function testBrowserNameIsHandedToTheDeferredPhase(): void
+    {
+        $named = $this->validateInputs($this->workbench(), ['tags' => '@test_7', 'behat_config' => $this->behatConfig, 'browser' => 'local-chrome']);
+        $default = $this->validateInputs($this->workbench(), ['tags' => '@test_7', 'behat_config' => $this->behatConfig]);
+
+        $this->assertSame('local-chrome', $named[8]);
+        $this->assertNull($default[8]);
+    }
+
+    /**
+     * One action object, two tasks: the first defers a constraint (no scope), the second is valid. The second
+     * deferred phase must start the run instead of re-throwing the first task's constraint.
+     *
+     * Only the first streamed chunk is read: it comes before any browser, port or run row, and a stale
+     * constraint would be thrown before it. The configured browser is an attached one, so nothing local is
+     * resolved either.
+     */
+    public function testASecondTaskOnTheSameActionDoesNotSeeTheFirstTasksConstraint(): void
+    {
+        $action = $this->action($this->workbench($this->remoteBrowser()));
+        $immediate = new \ReflectionMethod(RunTest::class, 'performImmediately');
+        $deferred = new \ReflectionMethod(RunTest::class, 'performDeferred');
+        $runImmediate = function (array $parameters) use ($action, $immediate): array {
+            $task = $this->createStub(TaskInterface::class);
+            $task->method('hasParameter')->willReturnCallback(fn($name) => array_key_exists($name, $parameters));
+            $task->method('getParameter')->willReturnCallback(fn($name) => $parameters[$name] ?? null);
+            return $immediate->invoke(
+                $action,
+                $task,
+                $this->createStub(DataTransactionInterface::class),
+                $this->createStub(ResultMessageStreamInterface::class)
+            );
+        };
+
+        $first = $runImmediate(['behat_config' => $this->behatConfig]);
+        $this->assertSame([], $first);
+        $this->assertNotNull((new \ReflectionProperty(RunTest::class, 'deferredConstraint'))->getValue($action));
+
+        $second = $runImmediate(['tags' => '@test_7', 'behat_config' => $this->behatConfig]);
+        $output = $deferred->invoke($action, ...$second);
+
+        $this->assertSame("===== BDT interactive run =====\n", $output->current());
     }
 
 }

@@ -11,7 +11,8 @@ use exface\Core\Exceptions\RuntimeException;
  * Starts and supervises a Chrome process on the machine that runs the tests.
  * 
  * Use this manager when Chrome should be launched by BDT itself, either headless or as a visible window.
- * Select it with the app-config key `BROWSER.MANAGER` and configure it in `BROWSER.MANAGER_CONFIG`.
+ * Select it with the "manager" of an entry of the app-config key `BROWSER.DEFINITIONS` and configure it in
+ * that entry's "config" (the example below).
  * 
  * ## Example
  * 
@@ -85,7 +86,7 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * @uxon-type string
      * @uxon-required true
      * 
-     * WHY A SETTER: receives the executable (from BROWSER.MANAGER_CONFIG or a CLI override) through
+     * WHY A SETTER: receives the executable (from the browser definition's config or a CLI override) through
      * UXON without coupling the manager to app config.
      */
     public function setExecutable(string $executable): void
@@ -218,7 +219,8 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
 
         if ($executable === null || $userDataDir === null) {
             $msg = '**ERROR** Local Chrome requires "executable" and "user_data_dir". '
-                . 'Please set "executable" in BROWSER.MANAGER_CONFIG and "user_data_dir" under DatabaseFormatterExtension > browser > config in your behat.yml.';
+                . 'Please set "executable" in ' . BrowserManagerFactory::describeSetting($this->getBrowserName(), 'executable')
+                . ' and "user_data_dir" under DatabaseFormatterExtension > browser > config in your behat.yml.';
             $this->getLogbook()->addLine($msg);
             $this->getLogbook()->addIndent(-1);
             throw new ConfigException($msg, null, null);
@@ -243,7 +245,8 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
                 $shownCommandLine = $commandLine === null ? '(command line not retrievable)' : $commandLine;
                 $msg = "**ERROR** Port {$port} is occupied by a FOREIGN process (PID {$existingPid}): {$shownCommandLine}. "
                     . 'Refusing to kill it. This usually indicates a port-band collision between projects or runs — '
-                    . 'check the port_band / port_band_interactive settings in bdt_parallel.yml and port_band_interactive / port_band_scheduled in BROWSER.MANAGER_CONFIG.';
+                    . 'check the port_band / port_band_interactive settings in bdt_parallel.yml and '
+                    . BrowserManagerFactory::describeSetting($this->getBrowserName(), 'port_band_interactive / port_band_scheduled') . '.';
                 $this->getLogbook()->addLine($msg);
                 $this->getLogbook()->addIndent(-1);
                 $this->getLogbook()->addIndent(-1);
@@ -418,7 +421,7 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     /**
      * Supplies the interactive port band so RunTest searches the window the manager config defines.
      *
-     * WHY HERE: the band is part of the local manager's configuration (BROWSER.MANAGER_CONFIG), and a
+     * WHY HERE: the band is part of the local manager's configuration (its browser definition), and a
      * remote manager has no ports at all, so coordinators read it from the manager instead of from
      * app-config keys.
      *
@@ -480,7 +483,7 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     public function getDebugHint(): ?string
     {
         return $this->resolveHeadless()
-            ? 'Chrome remains headless - set "headless": false in BROWSER.MANAGER_CONFIG to watch the browser'
+            ? 'Chrome remains headless - set "headless": false in ' . BrowserManagerFactory::describeSetting($this->getBrowserName(), 'headless') . ' to watch the browser'
             : 'Browser visible for stepping';
     }
 

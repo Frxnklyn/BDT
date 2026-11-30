@@ -3,8 +3,10 @@ namespace axenox\BDT\Tests\PHPUnit\Unit\Actions;
 
 use axenox\BDT\BDTApp;
 use axenox\BDT\Actions\RunTest;
+use axenox\BDT\Behat\Common\RunConstraintPresenter;
 use axenox\BDT\Behat\Common\RunLifecycle;
 use axenox\BDT\Behat\Common\RunScope;
+use axenox\BDT\Exceptions\RunConstraintException;
 use exface\Core\CommonLogic\Workbench;
 use exface\Core\Exceptions\RuntimeException;
 use exface\Core\Interfaces\DataSheets\DataColumnInterface;
@@ -23,7 +25,7 @@ use PHPUnit\Framework\TestCase;
  * The workbench is a real, unstarted one. The run row is the only part that needs a database, so it is a
  * stand-in sheet handed in through the lifecycle seam (see RunLifecycle::createRunSheet()). The browser is
  * an attached one, selected through the CLI endpoint, so the outcome does not depend on the machine's own
- * BROWSER.MANAGER configuration.
+ * BROWSER.DEFAULT / BROWSER.DEFINITIONS configuration.
  */
 class RunTestRunUidTest extends TestCase
 {
@@ -183,6 +185,8 @@ class RunTestRunUidTest extends TestCase
 
         $this->assertInstanceOf(RuntimeException::class, $error);
         $this->assertStringContainsString(RunScope::EMPTY_SCOPE_MESSAGE, $error->getMessage());
+        // A constraint (shown as NOT RUN in the web console), still wrapped with the UID for the command line.
+        $this->assertInstanceOf(RunConstraintException::class, RunConstraintPresenter::findConstraint($error));
         $this->assertStringContainsString("\nRun UID: " . self::UID, $error->getMessage());
         $this->assertSame('Run UID: ' . self::UID . "\n", end($chunks));
         $this->assertStringNotContainsString('all scenarios passed', implode('', $chunks));

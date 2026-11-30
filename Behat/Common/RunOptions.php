@@ -21,6 +21,15 @@ final class RunOptions
     public const CHROME_PATH = 'chrome_path';
     public const CHROME_ENDPOINT = 'chrome_endpoint';
     public const BASE_URL = 'base_url';
+    public const BROWSER = 'browser';
+
+    /**
+     * Description of --browser, declared identically by RunTest and RunParallel.
+     *
+     * WHY SHARED: the two actions offer the same option on neighbouring console presets; one text keeps
+     * them from describing it differently.
+     */
+    public const BROWSER_DESCRIPTION = 'Name of a browser from BROWSER.DEFINITIONS. Default: BROWSER.DEFAULT.';
 
     /**
      * Reads an optional option value, TRIMMED, returning NULL when it is absent or blank.

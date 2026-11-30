@@ -38,6 +38,22 @@ class AbstractBrowserManagerStartHistoryTest extends TestCase
 
         $this->assertCount(1, $manager->getStartHistory());
     }
+
+    /**
+     * chrome_info must tell which named browser a run used; legacy managers record NULL.
+     */
+    public function testHistoryEntryNamesTheBrowserDefinition(): void
+    {
+        $named = new ScriptedStartManager($this->createStub(WorkbenchInterface::class), [false], 'azure-chrome');
+        $legacy = new ScriptedStartManager($this->createStub(WorkbenchInterface::class), [false]);
+
+        $named->start();
+        $legacy->start();
+
+        $this->assertSame('azure-chrome', $named->getStartHistory()[0]['browser']);
+        $this->assertArrayHasKey('browser', $legacy->getStartHistory()[0]);
+        $this->assertNull($legacy->getStartHistory()[0]['browser']);
+    }
 }
 
 /**
@@ -50,9 +66,9 @@ class ScriptedStartManager extends AbstractBrowserManager
      *
      * @param bool[] $reuseFlags
      */
-    public function __construct(WorkbenchInterface $workbench, private array $reuseFlags)
+    public function __construct(WorkbenchInterface $workbench, private array $reuseFlags, ?string $browserName = null)
     {
-        parent::__construct($workbench);
+        parent::__construct($workbench, $browserName);
     }
 
     /**

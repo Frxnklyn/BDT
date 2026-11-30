@@ -87,4 +87,14 @@ interface BrowserManagerInterface
      * dropped or changed the hint. The manager that knows its own state now supplies the hint directly.
      */
     public function getDebugHint(): ?string;
+
+    /**
+     * Returns the name of the BROWSER.DEFINITIONS entry this manager was built from, or NULL when it was
+     * built from legacy keys or forced to a class the entry does not use.
+     *
+     * WHY ON THE INTERFACE: the run actions resolve the name once and must hand exactly that name to the
+     * Behat child (generated config browser.name) and into their messages, so the child never re-decides
+     * which browser runs. Reading it from the coordinator manager keeps the decision in the factory.
+     */
+    public function getBrowserName(): ?string;
 }

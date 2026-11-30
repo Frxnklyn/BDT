@@ -104,7 +104,8 @@ default:
     browser:
       # Per-run defaults for direct "behat" runs; RunTest/RunParallel replace this node.
       # The browser type and its other settings (executable, port bands, ...) come from the
-      # app-config keys BROWSER.MANAGER / BROWSER.MANAGER_CONFIG of axenox.BDT.
+      # app-config entry BROWSER.DEFINITIONS.<name> of axenox.BDT. RunTest/RunParallel write
+      # "name" (the browser chosen with --browser); without it BROWSER.DEFAULT is used.
       config:
         port: 9222
         user_data_dir: 'data\axenox\BDT\ChromeUserData'
