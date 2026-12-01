@@ -45,7 +45,7 @@ class LazyChromeDriver extends ChromeDriver
         $this->deferredConstructorArgs = [$api_url, $http_client, $base_url, $options];
     }
 
-    /**
+     /**
      * Resolves the CURRENT browser connection, then starts the session.
      *
      * WHY ON EVERY START: Chrome may have been restarted by the browser manager since the previous start, and
@@ -55,7 +55,6 @@ class LazyChromeDriver extends ChromeDriver
      * refuses to load an override with an incompatible signature (fatal error before Behat starts).
      * Declaring void here is also valid against older releases without a return type.
      */
-    // Was: public function start()
     public function start(): void
     {
         parent::__construct(...$this->deferredConstructorArgs);
