@@ -241,7 +241,12 @@ The generated lane config imports the base `behat.yml` and only adds the per-lan
 
 Both RunTest and RunParallel use `Behat\Common\GeneratedBehatConfig` to build extension settings and
 serialize the config with `Yaml::dump()`. Browser overrides have one implementation; the header is
-supplied by the caller. Profile paths and ports still come from the actions. Do not assemble YAML or
+supplied by the caller. The browser part comes from the browser manager as a `BrowserConfigFragment`
+(Mink `api_url`, optional `base_url`, the `browser` node); `GeneratedBehatConfig` only places it and
+knows no manager class. For a local browser the fragment is built by
+`SupportsParallelLanesInterface::buildLaneConfigFragment($port, $userDataDirRelative)` - RunParallel's lane
+writer and the interactive session lease both call it. Lane ports and lane profile paths still come from
+RunParallel. Do not assemble YAML or
 escape paths in either action. **Both actions write `run_uid` and `lane_id`** (lanes:
 `<run_uid>_lane<N>`; RunTest: `<run_uid>_interactive<slot>`), so the Behat child is always in attach-mode.
 The formatter key is written in ONE spelling for every config - without a leading backslash, exactly
@@ -513,7 +518,7 @@ therefore accepts `_laneN` **and** `_interactiveN` and throws for any other form
 `<TEST_USER.USERNAME>_interactive<slot>`. N caps the number of distinct interactive users, as the worker
 count caps the lane users. `UI5Browser::isTestUsername()` (used by `TestDataReaper`) recognises both slot
 kinds through the same pattern. The slot is taken **before the run row is created**, with the same
-flock mechanism as the port reservation (`PortProbingTrait::reserveFreeSlot()` on top of
+flock mechanism as the port reservation (`CrossProcessLockTrait::reserveFreeSlot()` on top of
 `reserveNumberedLock()`, lock files `interactive_user_slot_<n>.lock`), and released in the generator's
 outer `finally` on every exit path. When all N slots are in use the run is refused with a message naming
 the config key - there is no fallback to the base user or a shared slot.
@@ -522,12 +527,35 @@ the config key - there is no fallback to the base user or a shared slot.
 
 RunTest is the single-process sibling of the coordinator: resolve config and scope (in
 `performImmediately`, so a missing `behat.yml` fails before anything starts) →
-create the run row → yield `Run UID: <uid>` → expected counts → reserve port → write the interactive
-config → run Behat → finalize in the generator's `finally`, on every exit path (normal end, crash,
+create the run row → yield `Run UID: <uid>` → expected counts → reserve the browser session → write the
+interactive config → run Behat → finalize in the generator's `finally`, on every exit path (normal end, crash,
 timeout, any exception). Like RunParallel, it does not run `Behat init`. Behat's output is also written to `Logs/<run_uid>/interactive.log`, and the
 run log is built from it by the same `RunLogDigest` the fleet uses. The closing banner repeats the
 `Run UID:` line for every outcome. `DatabaseFormatter`'s owner mode remains only for a plain
 `vendor\bin\behat` call.
+
+**RunTest holds no browser knowledge.** It calls `$coordinator->reserveSession($cwd, $behatConfig)` on the
+manager built by `BrowserManagerFactory` and works only with the returned `BrowserLeaseInterface`:
+
+| Lease method | Local browser (`LocalChromeManager`) | Attached browser (`RemoteChromeManager`) |
+|---|---|---|
+| reserved by `reserveSession()` | interactive band (`port_band_interactive`, `bdt_parallel.yml` key `port_band_interactive` wins), a free port locked across processes (`port_<p>.lock`), profile dir `chrome_profiles\interactive<port>` | endpoint lock `chrome_endpoint_<sha256 of normalized endpoint>.lock`, then `start()` (tab snapshot) |
+| `getConfigFragment()` | `buildLaneConfigFragment($port, <profile dir>)` | api_url, base_url, name, empty config |
+| `getConfigFileKey()` → `behat_interactive_<key>.yml` | `<port>` | `remote_<sha256 of normalized endpoint>` |
+| `describe()` (console + run log) | `Allocated port <p> (band <a>-<b>)` | `Reserved external Chrome at <url>` |
+| `release()` | reap the profile dir (`BDT interactive cleanup`, 1 s settle), THEN unlock the port | `stop()` (close this run's tabs), THEN unlock the endpoint |
+
+`reserveSession()` is all or nothing: a failure after the lock (profile dir cannot be created, attach fails)
+gives the lock back before it throws. `release()` runs every step even if one throws, rethrows the first
+error, logs every later one (error level, naming the session and the step - after all steps ran), and is
+idempotent. RunTest's cleanup order: stop Behat → delete the generated config →
+`$lease->release()` → release the test-user slot → close out the run row. The lease is released even if
+the first two steps throw (nested `finally`), and again as a no-op safety net in the outer `finally` for a
+failure between the reservation and the start of Behat. A throw from that safety-net release is caught, not
+left to replace the exception in flight: the slot is still released and the run row still closed out; the
+original run error propagates and is recorded, and the release error only takes its place when there was
+no original error - otherwise it is logged (`RunLifecycle::logQuietly()`). RunTest uses only `CrossProcessLockTrait` (for the slot) - neither `PortProbingTrait` nor
+`ChromeProfileReaperTrait`. A new kind of browser implements `reserveSession()` and needs no RunTest change.
 
 ### Xdebug
 
@@ -699,6 +727,10 @@ Kept separate from `behat.yml` on purpose: `behat.yml` is *worker* config, the b
 10. **Deadlock victims are retried, everything else is re-thrown.** Being chosen as a deadlock victim
     is a documented, expected outcome with a rolled-back transaction — retrying is the only correct
     response. Constraint violations, connection losses and schema errors must still propagate.
+11. **Every command allow-list comes from `ConsoleCommandPolicy`.** The rerun console, the
+    feature-files console and the `BEHAT_TASKS` queue that starts scheduled RunParallel runs carry
+    copies of its lists in their model files; `ConsoleAllowListTest` fails when a copy drifts. Patterns
+    match the whole command; a list is never widened with a free-text regex.
 
 ---
 

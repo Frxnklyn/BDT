@@ -13,12 +13,30 @@ use exface\Core\Interfaces\Debug\LogBookInterface;
  * added without touching those callers.
  *
  * LIFECYCLE: {@see BrowserManagerFactory} creates exactly one validated manager per process (in the
- * DatabaseFormatter constructor) or a short-lived one (RunTest attaching to a remote browser). The
+ * DatabaseFormatter constructor) or a short-lived one (a run action that reserves a session through
+ * reserveSession()). The
  * browser context calls start() lazily before the first browser use, isAlive()/restart() during
  * recovery, and the formatter calls stop() once at the end of the run.
  */
 interface BrowserManagerInterface
 {
+    /**
+     * Reserves exactly one interactive browser session for a run action and returns it as a lease.
+     *
+     * WHY ON THE MANAGER: what a session consists of differs per kind of browser - a local browser needs a
+     * free port and a profile dir, an attached one an endpoint lock and a tab snapshot. RunTest used to do
+     * all of that itself and branch on the kind of browser; the manager that owns the knowledge now does it,
+     * so a new kind of browser needs no action change.
+     *
+     * WHY ALL OR NOTHING: if a step fails partway, whatever was already taken is given back before the
+     * exception leaves this method - the caller has no lease yet and could not release it.
+     *
+     * @param string $workingDir      Installation root (base of profile dirs and the like)
+     * @param string $behatConfigPath Absolute path of the base behat.yml (locates per-project overrides)
+     * @return BrowserLeaseInterface Session whose release() the caller must call on every exit path
+     */
+    public function reserveSession(string $workingDir, string $behatConfigPath): BrowserLeaseInterface;
+
     /**
      * Starts or attaches to a browser so callers can use one lifecycle contract for every browser type.
      */

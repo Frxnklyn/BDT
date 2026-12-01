@@ -1,6 +1,8 @@
 <?php
 namespace axenox\BDT\Behat\BrowserManagers;
 
+use axenox\BDT\Behat\Common\BdtPaths;
+use axenox\BDT\Behat\Common\Traits\CrossProcessLockTrait;
 use axenox\BDT\Exceptions\ConfigException;
 use exface\Core\Exceptions\RuntimeException;
 
@@ -36,6 +38,8 @@ use exface\Core\Exceptions\RuntimeException;
  */
 class RemoteChromeManager extends AbstractBrowserManager implements BrowserTabControlInterface
 {
+    use CrossProcessLockTrait;
+
     private ?string $endpoint = null;
     private ?string $baseUrl = null;
     private ?int $port = null;
@@ -190,6 +194,112 @@ class RemoteChromeManager extends AbstractBrowserManager implements BrowserTabCo
      */
     protected function waitBeforeRestart(): void
     {
+    }
+
+    /**
+     * Locks the endpoint for this installation, then attaches (start(): tab snapshot) - one RunTest session.
+     *
+     * WHY A LOCK: concurrent interactive runs in this installation must not share one remote browser - each
+     * closes the tabs it did not see at attach time, which would include the other run's tabs.
+     *
+     * WHY start() HERE: the tab snapshot must be taken before the Behat child opens any tab, otherwise
+     * stop() cannot tell this run's tabs from pre-existing ones. RunTest used to call it right after the
+     * reservation; it belongs to the session, so it is part of reserving it.
+     *
+     * WHY A FAILED start() GIVES BACK THE LOCK: the caller gets no lease from a failed reservation and so
+     * could never release the endpoint. stop() runs first, as it did when RunTest's cleanup handled a failed
+     * attach; a failure there still cannot skip the unlock (see BrowserSessionLease::release()).
+     *
+     * WHY RELEASE STOPS BEFORE IT UNLOCKS: the tabs are closed while the endpoint is still ours, so a run that
+     * takes it over never sees its tabs closed by us.
+     *
+     * {@inheritDoc}
+     * @see BrowserManagerInterface::reserveSession()
+     */
+    public function reserveSession(string $workingDir, string $behatConfigPath): BrowserLeaseInterface
+    {
+        $reservation = $this->reserveEndpointLock();
+        $lease = new BrowserSessionLease(
+            $this->buildConfigFragment(),
+            'remote_' . $this->endpointHash(),
+            'Reserved external Chrome at ' . $this->getApiUrl(),
+            [
+                'detach (stop)' => fn() => $this->stop(),
+                'release endpoint lock' => fn() => $this->releaseReservation($reservation)
+            ],
+            $this->getWorkbench()->getLogger()
+        );
+        $started = false;
+        try {
+            $this->start();
+            $started = true;
+        } finally {
+            // A finally and not a catch: if the release throws too, PHP keeps the start() failure as its
+            // previous exception instead of losing it.
+            if (! $started) {
+                $lease->release();
+            }
+        }
+        return $lease;
+    }
+
+    /**
+     * Describes this attached browser for the generated Behat config: its endpoint, its base_url, its name
+     * and an EMPTY browser.config.
+     *
+     * WHY THE CONFIG IS EMPTY BUT PRESENT: an attached browser has no per-run values, yet the key must be
+     * written so it replaces the base config's local defaults (see GeneratedBehatConfig::buildExtensions()).
+     *
+     * WHY PUBLIC: it is the one place that knows how an attached browser appears in a generated config;
+     * reserveSession() uses it, and so can a caller that needs the description without attaching.
+     */
+    public function buildConfigFragment(): BrowserConfigFragment
+    {
+        return new BrowserConfigFragment(
+            ChromeDevToolsHttpClient::normalizeEndpoint($this->getApiUrl()),
+            $this->getBaseUrl(),
+            $this->getBrowserName(),
+            []
+        );
+    }
+
+    /**
+     * Takes the cross-process lock of this endpoint or fails naming both possible causes.
+     *
+     * WHY THE FULL NORMALIZED ENDPOINT NAMES THE LOCK: many endpoints share a port (443), so only the whole
+     * URL identifies the browser. It is hashed because a URL is not a valid file name. The name is the one
+     * RunTest used, so locks held by processes started before this code moved stay valid.
+     *
+     * WHY reserveNamedLock(): the cross-process flock protocol (released by the OS when the owner dies, so a
+     * crash never strands the endpoint) is the one ports and slots use.
+     *
+     * @return array{handle:resource,lockPath:string} Reservation to release via releaseReservation()
+     * @throws RuntimeException if the endpoint is reserved by another run or its lock file cannot be opened
+     */
+    private function reserveEndpointLock(): array
+    {
+        $endpoint = $this->getApiUrl();
+        $lockName = 'chrome_endpoint_' . $this->endpointHash();
+        $reservation = $this->reserveNamedLock($lockName);
+        if ($reservation === null) {
+            throw new RuntimeException(
+                'Remote Chrome endpoint ' . $endpoint . ' could not be reserved: it is already reserved by another '
+                . 'BDT run, or its lock file "' . $lockName . '.lock" in ' . BdtPaths::relative(BdtPaths::FOLDER_PORT_LOCKS)
+                . ' cannot be opened.'
+            );
+        }
+        return $reservation;
+    }
+
+    /**
+     * Returns the sha256 of the normalized endpoint - the identity of this browser in lock and config file names.
+     *
+     * WHY ONE METHOD: the endpoint lock and the generated config file name must identify the same browser;
+     * two hash constructions could drift apart (e.g. one normalizing, one not).
+     */
+    private function endpointHash(): string
+    {
+        return hash('sha256', ChromeDevToolsHttpClient::normalizeEndpoint($this->getApiUrl()));
     }
 
     /**

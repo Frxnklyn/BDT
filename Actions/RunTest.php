@@ -3,7 +3,6 @@ namespace axenox\BDT\Actions;
 
 use axenox\BDT\BDTApp;
 use axenox\BDT\Behat\Common\BdtConfig;
-use axenox\BDT\Behat\Common\BdtPaths;
 use axenox\BDT\Behat\Common\BehatCommandBuilder;
 use axenox\BDT\Behat\Common\GeneratedBehatConfig;
 use axenox\BDT\Behat\Common\LaneNaming;
@@ -13,13 +12,10 @@ use axenox\BDT\Behat\Common\RunLifecycle;
 use axenox\BDT\Behat\Common\RunLogDigest;
 use axenox\BDT\Behat\Common\RunOptions;
 use axenox\BDT\Behat\Common\RunScope;
-use axenox\BDT\Behat\Common\Traits\ChromeProfileReaperTrait;
+use axenox\BDT\Behat\Common\Traits\CrossProcessLockTrait;
 use axenox\BDT\Behat\Common\Traits\FeaturePathResolverTrait;
-use axenox\BDT\Behat\Common\Traits\PortProbingTrait;
+use axenox\BDT\Behat\BrowserManagers\BrowserLeaseInterface;
 use axenox\BDT\Behat\BrowserManagers\BrowserManagerFactory;
-use axenox\BDT\Behat\BrowserManagers\BrowserManagerInterface;
-use axenox\BDT\Behat\BrowserManagers\ChromeDevToolsHttpClient;
-use axenox\BDT\Behat\BrowserManagers\SupportsParallelLanesInterface;
 use axenox\BDT\Exceptions\RunConstraintException;
 use exface\Core\CommonLogic\AbstractActionDeferred;
 use exface\Core\CommonLogic\Actions\ServiceParameter;
@@ -43,6 +39,11 @@ use Symfony\Component\Process\Exception\ProcessTimedOutException;
  * before Behat boots, and flow into Behat through a generated config file (the same channel
  * the scheduled fleet's lane configs use).
  *
+ * WHO KNOWS THE BROWSER: not this action. It asks the selected browser manager for a session
+ * (BrowserManagerInterface::reserveSession()) and works only with the returned lease - its config
+ * fragment, its file key, its description and its release(). Port band, port and endpoint locks,
+ * profile dirs and attaching belong to the manager, so a new kind of browser needs no change here.
+ *
  * WHO OWNS THE RUN ROW: this action does, exactly like the RunParallel coordinator - with one Behat
  * process instead of a fleet. It creates the run row, writes the expected counts,
  * starts Behat in ATTACH-MODE (the generated config carries run_uid and lane_id, so DatabaseFormatter
@@ -61,25 +62,13 @@ use Symfony\Component\Process\Exception\ProcessTimedOutException;
  */
 class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
 {
-    use PortProbingTrait;
-    use ChromeProfileReaperTrait;
+    use CrossProcessLockTrait;
     use FeaturePathResolverTrait;
-
-    private ?string $browserExecutable = null;
 
     // Name of the file in the run's log directory that receives the Behat output, and the run-log section
     // that describes the Behat process.
     private const LOG_FILE_NAME = 'interactive.log';
     private const LOG_SECTION   = 'Interactive run';
-
-    // The interactive port band lives in the local manager's configuration (port_band_interactive)
-    // and is DELIBERATELY separate from the scheduled band: a tester pressing the button while the
-    // nightly fleet is running must be steered into a disjoint port window, so even a probe race can
-    // only hit another interactive run - which the local manager's foreign-Chrome guard then fails loudly.
-
-    // Per-project bdt_parallel.yml key for the interactive band. Lives NEXT TO the scheduled
-    // "port_band" key in the same override file; either may be present independently.
-    private const OVERRIDE_KEY_INTERACTIVE = 'port_band_interactive';
 
     // Default size of the pool of interactive test-user slots (see LaneNaming::interactiveLaneId()). The lock
     // prefix names the pool's lock files; it must differ from the port locks' prefix.
@@ -278,7 +267,8 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
      *     (describeInvocation() is recorded as behat_command);
      *  3. yield "Run UID: <uid>" immediately, so even a run that dies later can be found in the DB;
      *  4. write the expected counts - attach-mode Behat skips this;
-     *  5. reserve the port - as late as possible, to keep the probe->bind race window small;
+     *  5. reserve the browser session (for a local browser: the port) - as late as possible, to keep the
+     *     probe->bind race window small;
      *  6. write the interactive config, carrying run_uid and lane_id;
      *  7. run Behat, teeing its output into the console stream and Logs/<run_uid>/interactive.log;
      *  8. finalize the row in the generator's finally, on EVERY exit path.
@@ -331,11 +321,6 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
         // the same reason RunParallel does it: a misconfigured browser must stop the run before a run record
         // exists that would have to be closed as failed.
         $coordinator = BrowserManagerFactory::create($this->getWorkbench(), null, null, $browserName);
-        // Capability, not class name, decides the flow: a manager that supports parallel lanes owns a
-        // browser process (port, profile dir, sweeps); any other manager attaches to an external
-        // browser (endpoint lock, tab-only cleanup).
-        $ownsBrowser = $coordinator instanceof SupportsParallelLanesInterface;
-        $this->browserExecutable = $ownsBrowser ? $coordinator->getExecutable() : null;
 
         // --- Step 1: resolve the scope against the existing behat.yml ---
         // The base config itself was resolved in performImmediately(). Still before any persistent state:
@@ -374,14 +359,12 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
         } catch (\Throwable $e) {
             // Not a suppression: re-thrown at once. The outer finally below does not exist yet, so the slot
             // has to be given back here or a failed row creation would keep it locked.
-            $this->releaseReservedPort($slotReservation);
+            $this->releaseReservation($slotReservation);
             throw $e;
         }
 
-        $reservation = null;
-        $port = 0;
+        $lease = null;
         $configPath = null;
-        $attachedManager = null;
         $process = null;
         $logDir = null;
         $logHandle = null;
@@ -409,29 +392,17 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
                 throw new RunConstraintException(RunScope::EMPTY_SCOPE_MESSAGE);
             }
 
-            // --- Step 5: allocate a collision-free port from the INTERACTIVE band (late, on purpose) ---
-            // Reserve the port ACROSS PROCESSES, not just probe it: independent concurrent interactive
-            // runs each pick a port seconds before Chrome binds it, so a bare probe hands the same port
-            // to all of them (and, because the port also names the profile dir, collapses their Chrome
-            // profiles into one). The cross-process lock keeps this port ours from here until the run
-            // ends - released in the resource cleanup below so the next tester can claim it.
-            if (! $ownsBrowser) {
-                $reservation = $this->reserveRemoteEndpoint($coordinator->getApiUrl());
-                $allocationMessage = 'Reserved external Chrome at ' . $coordinator->getApiUrl() . "\n";
-            } else {
-                [$portStart, $portEnd] = $this->resolvePortBand(
-                    $behatConfig,
-                    self::OVERRIDE_KEY_INTERACTIVE,
-                    $coordinator->getPortBandInteractive(),
-                    BrowserManagerFactory::describeSetting($coordinator->getBrowserName(), 'port_band_interactive')
-                );
-                $reservation = $this->reserveFreePort($portStart, $portEnd);
-                $port = $reservation['port'];
-                $allocationMessage = 'Allocated port ' . $port . ' (band ' . $portStart . '-' . $portEnd . ")\n";
-            }
+            // --- Step 5: reserve the browser session (late, on purpose) ---
+            // The manager reserves whatever a session of its browser needs - for a local browser a port of
+            // the INTERACTIVE band, locked across processes, and its profile dir; for an attached browser
+            // the endpoint lock and the tab snapshot. Late, to keep the probe->bind race window small. The
+            // lease holds it all until it is released in the resource cleanup below, so the next tester can
+            // claim it.
+            $lease = $coordinator->reserveSession($cwd, $behatConfig);
+            $allocationMessage = $lease->describe() . "\n";
 
             // The run's log directory and the file that receives Behat's output. Opened only once the
-            // port is ours, so a run that never got to start Behat leaves no empty log behind.
+            // session is ours, so a run that never got to start Behat leaves no empty log behind.
             $logDir = $lifecycle->ensureLogDir($cwd);
             $logHandle = $lifecycle->openLogFile($logDir, self::LOG_FILE_NAME);
             $runLog = $lifecycle->getRunLog();
@@ -443,12 +414,8 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
 
             try {
                 yield $allocationMessage;
-                if (! $ownsBrowser) {
-                    $attachedManager = $coordinator;
-                    $attachedManager->start();
-                }
-                // --- Step 6: generate the per-run config carrying the port and the run identity into Behat ---
-                $configPath = $this->writeInteractiveConfig($cwd, $behatConfig, $coordinator, $port, $runUid, $userSlot);
+                // --- Step 6: generate the per-run config carrying the browser session and the run identity into Behat ---
+                $configPath = $this->writeInteractiveConfig($behatConfig, $lease, $runUid, $userSlot);
                 yield 'Config: ' . basename($configPath) . "\n\n";
 
                 // --- Step 7: run Behat, streaming output; classify the exit code at the end ---
@@ -533,38 +500,29 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
                 }
             } finally {
                 // OS resources first, DB-backed logging last (see closeOutRun()).
-                // WHY A NESTED FINALLY AROUND THE REAP: the steps before it can throw (Symfony's
-                // Process::stop() does when Windows refuses to kill the child, an attached manager's stop()
-                // can fail), and a throw there used to skip the reap while the outer finally still released
-                // the port - handing another run a port whose Chrome may still be alive. The nested finally
-                // makes the reap run whatever happens above it; the exception itself still propagates.
+                // WHY A NESTED FINALLY AROUND THE LEASE RELEASE: the steps before it can throw (Symfony's
+                // Process::stop() does when Windows refuses to kill the child), and a throw there used to skip
+                // the reap while the outer finally still released the port - handing another run a port whose
+                // Chrome may still be alive. The nested finally makes the release run whatever happens above
+                // it; the exception itself still propagates. Released HERE, inside the run's catch, so a failing
+                // release (e.g. an attached browser's stop()) is recorded as the run's error like before.
                 try {
                     if ($process !== null && $process->isRunning()) {
                         $process->stop(0);
                     }
-                    if ($attachedManager !== null) {
-                        $attachedManager->stop();
-                    }
-                    // Delete the generated config regardless of how the run ended. The port-based
-                    // filename means the next run on this port simply overwrites it, so a leftover on a
-                    // hard failure is harmless - but tidy up on the normal path.
+                    // Delete the generated config regardless of how the run ended. The lease-keyed
+                    // filename means the next run on this session key simply overwrites it, so a leftover on
+                    // a hard failure is harmless - but tidy up on the normal path.
                     if ($configPath !== null) {
                         @unlink($configPath);
                     }
                 } finally {
-                    // Reap any orphaned Chrome bound to THIS run's interactive profile and remove the profile
-                    // dir BEFORE releasing the port. The Behat child launches Chrome detached, so a
-                    // timed-out/crashed run can leave the browser alive holding the profile - hence an explicit
-                    // reap, not a bare rmdir. Done before releaseReservedPort() (outer finally) so the freed
-                    // port cannot be reclaimed by another interactive run whose fresh interactive<port> dir we
-                    // would then delete. reapProfileDirQuietly() never throws.
-                    if ($ownsBrowser) {
-                        $this->reapProfileDirQuietly(
-                            $cwd . DIRECTORY_SEPARATOR . $this->interactiveProfileDirRelative((int) $port),
-                            'BDT interactive cleanup',
-                            1_000_000
-                        );
-                    }
+                    // The lease gives back the browser session in its own safe order: a local browser reaps any
+                    // orphaned Chrome bound to the session's profile and removes the profile dir BEFORE it
+                    // unlocks the port, so the freed port cannot be reclaimed by another interactive run whose
+                    // fresh interactive<port> dir would then be deleted; an attached browser closes this run's
+                    // tabs BEFORE it unlocks the endpoint.
+                    $lease->release();
                 }
             }
         } catch (\Throwable $e) {
@@ -577,19 +535,42 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
             $runError = $e;
             throw $lifecycle->withRunUid($e);
         } finally {
-            // Release the cross-process reservations - port or endpoint, and the test-user slot - no matter
-            // how the run ended. WHY HERE AND NOT IN THE INNER FINALLY: that one is only entered once Behat
-            // is about to start, but both reservations are taken earlier (the port, then the log
-            // directory and file, can still throw in between), and an exception in the inner finally
-            // itself (a failing attached-browser stop) must not skip them either. They still follow the
-            // Chrome reap above, so a freed port cannot be reclaimed by a run whose fresh interactive<port>
-            // dir would then be deleted. Releasing is idempotent, and it comes BEFORE the DB-backed
-            // close-out: freeing OS resources must never wait for the database.
-            if ($reservation !== null) {
-                $this->releaseReservedPort($reservation);
+            // Release the cross-process reservations - the browser session, and the test-user slot - no
+            // matter how the run ended. WHY HERE AS WELL AS IN THE INNER FINALLY: that one is only entered once
+            // Behat is about to start, but both reservations are taken earlier (the session, then the log
+            // directory and file, can still throw in between). The lease release is idempotent, so on the
+            // normal path this call does nothing. Releasing comes BEFORE the DB-backed close-out: freeing OS
+            // resources must never wait for the database.
+            //
+            // WHY THE RELEASE ERROR IS CAUGHT AND NOT LEFT TO A NESTED FINALLY: a throw inside a finally
+            // replaces the exception already in flight. When this safety-net release does real work, an
+            // earlier step HAS failed - and letting the release error escape would hide that original failure
+            // from the caller and from error_message, which is the reason the run is broken. So the release
+            // error is held here: the slot release and closeOutRun() always run after it, and the release error
+            // becomes the run's error only when there was none; otherwise it is logged once the row is closed.
+            $leaseReleaseError = null;
+            try {
+                if ($lease !== null) {
+                    $lease->release();
+                }
+            } catch (\Throwable $releaseFailure) {
+                // Not a suppression: rethrown below when it is the run's only error, logged otherwise.
+                $leaseReleaseError = $releaseFailure;
             }
-            $this->releaseReservedPort($slotReservation);
+            $releaseErrorIsTheRunError = $leaseReleaseError !== null && $runError === null;
+            if ($releaseErrorIsTheRunError) {
+                $runError = $leaseReleaseError;
+            }
+            $this->releaseReservation($slotReservation);
             $this->closeOutRun($lifecycle, $logDir, $logHandle, $processStarted, $workerError, $runError);
+            if ($releaseErrorIsTheRunError) {
+                throw $lifecycle->withRunUid($leaseReleaseError);
+            }
+            if ($leaseReleaseError !== null) {
+                // DB-backed logging last and guarded (logQuietly() never throws); the original run error, already
+                // in flight from the catch above, keeps propagating.
+                $lifecycle->logQuietly($leaseReleaseError);
+            }
         }
     }
 
@@ -760,7 +741,7 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
      * WHY IMPORTS THE BASE INSTEAD OF DUPLICATING IT: the generated file sits in the same
      * directory as the base config, so "imports: [<base>]" resolves relatively and %paths.base%
      * stays identical to a plain run - exactly the lane-config pattern proven in RunParallel.
-     * It only ADDS the per-run overrides: the Mink api_url, the browser node and the run identity.
+     * It only ADDS the per-run overrides: the browser session's config fragment and the run identity.
      * The identity is run_uid plus lane_id ("<run_uid>_interactive<slot>", the slot being the run's
      * reserved test-user slot, independent of how the browser is attached): that makes the Behat child run in
      * ATTACH-MODE, binding to the run row this action created instead of creating one itself, exactly as
@@ -768,48 +749,24 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
      * are always written together. The lane_id also selects the test user (see
      * LaneNaming::slotToken()), so concurrent interactive runs never share a user row.
      *
-     * WHAT GOES INTO THE browser NODE: only per-run values. For a browser BDT launches itself that is
-     * the port and the isolated profile dir; an external browser gets none. Together with them goes
-     * browser.name - the browser this action resolved - so the Behat child builds exactly that definition
-     * and both processes always agree.
+     * WHY THE BROWSER PART COMES FROM THE LEASE: what goes into the Mink session and the browser node
+     * (api_url, base_url, browser name, per-run values such as port and profile dir) is browser knowledge.
+     * This action used to branch on the kind of browser to build it; the manager that reserved the session
+     * now describes it, so a new kind of browser needs no change here.
      *
-     * WHY THE api_url COMES FROM THE MANAGER CODE: LocalChromeManager::buildApiUrl() and the remote
-     * manager's own endpoint are what the manager uses at run time. A hand-built string here is how the
-     * two drifted apart before (localhost vs 127.0.0.1, with an IPv6 lookup delay on Windows).
-     *
-     * WHY A PORT-BASED FILENAME AND PROFILE DIR: the port is unique among concurrently running
-     * BDT instances by construction (the probe skipped bound ports), so behat_interactive_<port>.yml
-     * and chrome_profiles\interactive<port> can never be shared by two live runs - and both are
-     * bounded by the band width, so nothing accumulates across runs; a later run on the same
-     * port reuses/overwrites them.
-     *
-     * IMPORTANT: user_data_dir is written as a RELATIVE path because the local manager
-     * prepends getcwd(); an absolute path would be double-prepended into a broken
-     * "C:\...\C:\..." path and Chrome would fall back to the real default profile.
-     * An external browser gets no profile dir and no port.
+     * WHY THE LEASE NAMES THE FILE: its key is unique among concurrently running BDT instances by
+     * construction (a locked port or a locked endpoint), so behat_interactive_<key>.yml can never be
+     * shared by two live runs, and a later run on the same key overwrites it instead of accumulating files.
      */
     private function writeInteractiveConfig(
-        string $workingDir,
         string $behatConfig,
-        BrowserManagerInterface $coordinator,
-        int $port,
+        BrowserLeaseInterface $lease,
         string $runUid,
         int $userSlot
     ): string {
-        $userDataDirRelative = '';
-        if ($coordinator instanceof SupportsParallelLanesInterface) {
-            $userDataDirRelative = $this->interactiveProfileDirRelative($port);
-            // ensure() creates the dir or throws; the name comes from the same method the cleanup uses.
-            BdtPaths::ensure($workingDir, BdtPaths::FOLDER_CHROME_PROFILES, $this->interactiveProfileDirName($port));
-            $configPath = dirname($behatConfig) . DIRECTORY_SEPARATOR . 'behat_interactive_' . $port . '.yml';
-        } else {
-            $configPath = dirname($behatConfig) . DIRECTORY_SEPARATOR
-                . 'behat_interactive_remote_' . hash('sha256', ChromeDevToolsHttpClient::normalizeEndpoint($coordinator->getApiUrl())) . '.yml';
-        }
+        $configPath = dirname($behatConfig) . DIRECTORY_SEPARATOR . 'behat_interactive_' . $lease->getConfigFileKey() . '.yml';
         $extensions = GeneratedBehatConfig::buildExtensions(
-            $coordinator,
-            $port,
-            $userDataDirRelative,
+            $lease->getConfigFragment(),
             $runUid,
             LaneNaming::interactiveLaneId($runUid, $userSlot)
         );
@@ -849,73 +806,5 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
             );
         }
         return $slots;
-    }
-
-    /**
-     * Prevents concurrent interactive runs in this installation from sharing one remote browser.
-     *
-     * WHY THE FULL NORMALIZED ENDPOINT NAMES THE LOCK: many endpoints share a port (443), so only the whole
-     * URL identifies the browser. It is hashed because a URL is not a valid file name.
-     *
-     * WHY reserveNamedLock(): the cross-process flock protocol (released by the OS when the owner dies, so a
-     * crash never strands the endpoint) is the one ports and slots use; this method used to carry its own
-     * fopen/flock copy of it.
-     *
-     * @return array{handle:resource,lockPath:string} Reservation to release via releaseReservedPort()
-     * @throws RuntimeException if the endpoint is reserved by another run or its lock file cannot be opened
-     */
-    private function reserveRemoteEndpoint(string $endpoint): array
-    {
-        $lockName = 'chrome_endpoint_' . hash('sha256', ChromeDevToolsHttpClient::normalizeEndpoint($endpoint));
-        $reservation = $this->reserveNamedLock($lockName);
-        if ($reservation === null) {
-            throw new RuntimeException(
-                'Remote Chrome endpoint ' . $endpoint . ' could not be reserved: it is already reserved by another '
-                . 'BDT run, or its lock file "' . $lockName . '.lock" in ' . BdtPaths::relative(BdtPaths::FOLDER_PORT_LOCKS)
-                . ' cannot be opened.'
-            );
-        }
-        return $reservation;
-    }
-
-    /**
-     * Supplies the executable passed to this run so its browser processes can be found by image name.
-     *
-     * WHY NULLABLE: process enumeration can be reached before a local executable is known, and a
-     * remote run has no local browser executable at all.
-     */
-    protected function getBrowserExecutable(): ?string
-    {
-        return $this->browserExecutable;
-    }
-
-    /**
-     * Returns THIS interactive run's Chrome profile dir, relative to the installation root.
-     *
-     * WHY IT EXISTS: the profile dir is CREATED in writeInteractiveConfig() and DELETED by the reap in
-     * performDeferred()'s finally. Those two built the path independently, with a comment demanding
-     * they "mirror" each other - a mirror that only a human could enforce, on a path whose one use is
-     * recursive deletion. Deriving both from one method makes the mirror structural instead of
-     * documented.
-     *
-     * WHY RELATIVE: writeInteractiveConfig() must write exactly this value into the config's
-     * user_data_dir, which the local manager resolves against getcwd(); the cleanup simply
-     * prepends its own working dir. Returning the relative form serves both without a second method.
-     */
-    private function interactiveProfileDirRelative(int $port): string
-    {
-        return BdtPaths::relative(BdtPaths::FOLDER_CHROME_PROFILES, $this->interactiveProfileDirName($port));
-    }
-
-    /**
-     * Returns the name of THIS interactive run's profile dir: "interactive<port>".
-     *
-     * WHY SEPARATE FROM interactiveProfileDirRelative(): writeInteractiveConfig() creates the dir through
-     * BdtPaths::ensure(), which takes the segments rather than a finished path. It used to spell the name a
-     * second time for that call - exactly the create/delete pair that must never drift.
-     */
-    private function interactiveProfileDirName(int $port): string
-    {
-        return 'interactive' . $port;
     }
 }

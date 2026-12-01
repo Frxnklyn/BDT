@@ -2,7 +2,7 @@
 namespace axenox\BDT\Tests\PHPUnit\Unit\Common;
 
 use axenox\BDT\BDTApp;
-use axenox\BDT\Behat\Common\RerunCommandPolicy;
+use axenox\BDT\Behat\Common\ConsoleCommandPolicy;
 use axenox\BDT\Behat\Common\RunOptions;
 use axenox\BDT\Behat\Common\RunScope;
 use axenox\BDT\Exceptions\RunConstraintException;
@@ -278,6 +278,6 @@ class RunScopeTest extends TestCase
 
         $this->assertSame('vendor/bin/action axenox.BDT:RunParallel --tags=@a', $default);
         $this->assertSame('vendor/bin/action axenox.BDT:RunParallel --tags=@a --browser=azure-chrome', $named);
-        $this->assertTrue(RerunCommandPolicy::isAllowed($named));
+        $this->assertTrue(ConsoleCommandPolicy::isAllowedByRerunConsole($named));
     }
 }

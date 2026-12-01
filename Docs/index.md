@@ -1,5 +1,7 @@
 # BDT: Behavior-driven testing for pages
 
+Changes between versions, including breaking changes and how to migrate: [Release history](https://github.com/axenox/bdt/blob/master/HISTORY.md).
+
 ## Preparing an installation for testing
 
 Run the commands below from the installation root, using the PHP CLI configured for that installation.
@@ -84,6 +86,23 @@ vendor\bin\action axenox.BDT:RunTest --suite=my.APP
 | `--suite` | Behat suite name. Selectors can be combined; at least one of `--tags`, `--feature`, `--suite` is required. |
 | `--behat_config` | Base config imported by the generated config; must be in the installation root. Defaults to `PARALLEL.BEHAT_CONFIG`, then installation-root `behat.yml`. |
 | `--browser` | Name of a browser from `BROWSER.DEFINITIONS`. Default: `BROWSER.DEFAULT`. |
+
+**The web consoles and the scheduled test queue accept only these command forms** (either slash in
+`vendor/bin/...`):
+
+- **Test Runs rerun console:** the run command
+  `vendor/bin/action axenox.BDT:RunTest|RunParallel --name=value ...` and
+  `vendor/bin/action axenox.BDT:Behat init`.
+- **Feature-files console** ("Edit features" page): the run command, `vendor/bin/action axenox.BDT:Behat init`,
+  `vendor/bin/action axenox.BDT:Behat init --addApp=<app alias>` (e.g. `my.APP`) and
+  `vendor/bin/behat "vendor/<path>.feature" --colors --dry-run` (path in double quotes, no `..` folder).
+- **Queue `BEHAT_TASKS`** (scheduled runs): the run command only.
+
+Put a value with spaces, `&&`, `||` or
+parentheses in double quotes, e.g. `--tags="@Foo && ~@Bar"` or
+`--feature="vendor/my/app/Tests/Behat/Features/My feature.feature"`. A value may not contain `"`, `%`, `!`,
+`;`, `$`, a backtick, `?`, `<`, `>` or `^`, and a quoted value may not end in `/` or `\`. Anything else is
+answered with `Command not allowed!`.
 
 Every browser - local or remote - is a named entry in `BROWSER.DEFINITIONS`; there are no command-line
 options that describe a browser. A different Chrome executable goes into the `executable` setting of a
