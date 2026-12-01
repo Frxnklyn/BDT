@@ -523,7 +523,9 @@ entry explains.
 
 * Resource reclamation now runs **before** any DB-backed logging, and cleanup is independently
   guarded so a failing logger can only cost a log line.
-* All path construction routed through single helpers (`laneProfileDir()`, `chromeProfilesRoot()`).
+* All path construction routed through single helpers (`laneProfileDir()`, `chromeProfilesRoot()` - since
+  the lane set move both live in `LocalChromeLaneSet`, see "Lane resources moved into the browser manager's
+  lane set").
 * Only single quotes are escaped in YAML values; backslashes are left alone.
 * Reaping happens after **every feature run** (not only at end of run), plus an end-of-run backstop,
   plus an identity-based and an age-based sweep at the start of the next run.
@@ -683,10 +685,11 @@ is retried up to three times before giving up). Every caller distinguishes the t
   Profile dirs are NOT deleted in this case: removing a profile while its browser may still be alive
   is what produces an orphan process that later sweeps cannot attribute.
 
-Affected paths: `LocalChromeManager::stop()`, `RunParallel::cleanupLaneChromes()`, and both sweeps in
+Affected paths: `LocalChromeManager::stop()`, `LocalChromeLaneSet::cleanupLaneChromes()` (formerly
+`RunParallel::cleanupLaneChromes()`), and both sweeps in
 `ChromeProfileReaperTrait`, plus the single-dir reap `ChromeProfileReaperTrait::reapProfileDirQuietly()`
-used by `RunParallel::reapLaneProfile()` and by RunTest's interactive close-out (formerly
-`RunTest::cleanupInteractiveChrome()`).
+used by `LocalChromeLaneSet::reapLaneProfile()` (formerly `RunParallel::reapLaneProfile()`) and by RunTest's
+interactive close-out (formerly `RunTest::cleanupInteractiveChrome()`).
 
 ### What to do when you see the warning
 Nothing is lost — the next run's startup sweep reclaims what was skipped. Repeated warnings mean the
@@ -855,7 +858,10 @@ In the web console this is a plain message. On the command line the action ends 
 
 **Cause:** The configured executable path is missing or points to a directory. Previously a bad path
 could surface as a separate launch failure in each lane. The coordinator now checks it once before
-creating the run or starting workers.
+creating the run or starting workers (`SupportsParallelLanesInterface::validateForLanes()`, for a local
+browser `LocalChromeManager`; formerly `RunParallel::validateCoordinatorExecutable()`). RunTest runs the
+same check at the start of `reserveSession()`, so the same message now also appears there - inside the
+run, under its run UID - instead of as a launch failure of the Behat child.
 
 **What to do:** Check `executable` in the `config` of the selected entry of `BROWSER.DEFINITIONS`, or the
 legacy `BROWSER.MANAGER_CONFIG.executable` or `PARALLEL.CHROME_PATH`. Relative paths are resolved from the
@@ -885,13 +891,13 @@ installation and user layers, or migrate all settings into `BROWSER.DEFINITIONS`
 **Symptom:** The coordinator banner reports `port 9222` while lanes use another port range.
 
 **Cause:** The coordinator does not own a browser port; the normal manager description previously reported
-the default driver port in the banner. The banner now uses a port-free coordinator description and displays the resolved scheduled lane band,
-including any `bdt_parallel.yml` override, and passes the same band to the fleet.
+the default driver port in the banner. The banner now prints the lane set's description
+(`BrowserLaneSetInterface::describe()`), which resolves the scheduled lane band - including any
+`bdt_parallel.yml` override - once and reserves the lanes from that same band. Since the lane set move the
+line reads `Browser:  local Chrome, headless, lanes on ports <a>-<b>` (formerly `Chrome:   ...`).
 
 **What to do:** Compare `lanes on ports` in the banner with the lane port in the worker log. Check
 `bdt_parallel.yml` and `port_band_scheduled` in the `config` of the selected entry of `BROWSER.DEFINITIONS` if the band is unexpected.
-The coordinator reference now declares the parallel-lane capability as well as the browser interface,
-so banner calls to the lane-specific description are checked without changing runtime behavior.
 
 ## Choosing a browser with --browser
 
@@ -914,3 +920,42 @@ so banner calls to the lane-specific description are checked without changing ru
 - Add the browser to `BROWSER.DEFINITIONS` (manager plus its config, for example `endpoint` and `base_url` for a remote browser) and pass `--browser=<name>`, or make it the default with `BROWSER.DEFAULT`.
 - A different Chrome executable goes into the `executable` setting of a local definition.
 - For an older run, start it again with the same tags and `--browser` instead of using its rerun button.
+
+## Lane resources moved into the browser manager's lane set (where is `reapLaneProfile()`?)
+
+**Symptom:** You look for the lane port, the lane profile dir, the per-feature reap or the startup sweeps in
+`RunParallel` and cannot find them; or the banner line `Chrome:   ...` is now `Browser:  ...`.
+
+**Cause:** Refactoring only - RunParallel no longer knows Chrome. Everything browser-specific of a lane moved
+unchanged into the browser manager's lane set: `SupportsParallelLanesInterface::openLaneSet()` returns a
+`BrowserLaneSetInterface` (local browser: `Behat/BrowserManagers/LocalChromeLaneSet.php`), and every lane is a
+`BrowserLaneLeaseInterface`. Former RunParallel members and where they live now:
+
+| Former `RunParallel` member | Now |
+|---|---|
+| `validateCoordinatorExecutable()` | `LocalChromeManager::validateForLanes()` (private `assertExecutableIsFile()`, also run by `reserveSession()`) |
+| `resolvePortBand(..., OVERRIDE_KEY_SCHEDULED, ...)`, banner `describeForParallelLanes()` | `LocalChromeLaneSet::describe()` (band resolved once, on first use) |
+| `reapProfilesOfInactiveRuns()` / `reapStaleChromeProfiles()` at startup | `LocalChromeLaneSet::sweepLeftovers()` - RunParallel still decides the active runs (`findActiveRunUids()`) and logs the lines |
+| `reserveFreePort()`, `$heldPorts`, `$portReservations`, `laneProfileDir()`, `laneProfileSegments()`, `ensureLaneProfileDir()` | `LocalChromeLaneSet::reserveLane()` and its private helpers |
+| `ensureLaneProfileDir()` before every feature | `BrowserLaneLeaseInterface::prepareForFeature()` |
+| `reapLaneProfile()` after every feature and in `killHungLane()` | `BrowserLaneLeaseInterface::resetAfterFeature()` (never throws) |
+| `cleanupLaneChromes()` then `releaseLanePortReservations()` in the coordinator's `finally` | `BrowserLaneSetInterface::close()` - same order, one process snapshot, never throws, idempotent |
+| `releaseLanePortReservations($lane)` after a failed lane config write | `$laneLease->release()` - now reaps the (empty) lane dir before it unlocks the port |
+| `getBrowserExecutable()`, `$browserExecutable`, `chromeProfilesRoot()`, `LANE_REAP_SETTLE_MICROSECONDS` | `LocalChromeLaneSet` |
+
+What stayed in RunParallel: input checks, run row / lifecycle, `findActiveRunUids()`, the feature queue,
+worker processes and their logs, writing `behat_scheduled_lane<N>.yml` (from the lease's config fragment) and
+the close-out. All names on disk are unchanged: `portlocks\port_<n>.lock`, `chrome_profiles\<run_uid>_lane<N>`,
+`behat_scheduled_lane<N>.yml`, so runs started before and after the change recognize each other's leftovers.
+
+Two visible differences: the banner label is `Browser:` instead of `Chrome:` (value unchanged), and RunTest
+now (a) refuses an executable that is not a file at the start of `reserveSession()` and (b) runs the age-based
+profile sweep (6 h, the same constant as the fleet) before it reserves its port, so a hard-killed RunTest's
+`interactive<port>` dir is reclaimed even on installations that never run RunParallel. Its lines are logged as
+`BDT stale profile sweep: ...`.
+
+**How to recognize the same problem next time:** if a lane leaks a browser or a port, look in
+`LocalChromeLaneSet` (lane resources) or `BrowserLaneLease` (the never-throw guard of the per-feature reset),
+not in RunParallel. The ordering invariant "every lane browser gone before any lane port is unlocked" is
+pinned by `LocalChromeLaneSetTest::testCloseKillsAndRemovesEveryLaneOfTheRunBeforeItUnlocksAnyPort`, the
+"browser freed before the DB logger" order of `killHungLane()` by `RunParallelLaneLifecycleTest`.

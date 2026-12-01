@@ -2,7 +2,6 @@
 namespace axenox\BDT\Tests\PHPUnit\Unit\BrowserManagers;
 
 use axenox\BDT\Behat\BrowserManagers\BrowserLeaseInterface;
-use axenox\BDT\Behat\BrowserManagers\BrowserStartResult;
 use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
 use axenox\BDT\Behat\Common\BdtPaths;
 use exface\Core\Exceptions\RuntimeException;
@@ -165,36 +164,3 @@ class RemoteChromeSessionLeaseTest extends TestCase
     }
 }
 
-/**
- * Remote manager whose attach and detach are scripted, so the reservation runs without a reachable browser.
- */
-class ScriptedRemoteChromeManager extends RemoteChromeManager
-{
-    public int $starts = 0;
-    public int $stops = 0;
-    public ?\Throwable $startFailure = null;
-    public ?\Throwable $stopFailure = null;
-
-    /**
-     * Counts the attach and fails it when scripted to.
-     */
-    protected function doStart(): BrowserStartResult
-    {
-        $this->starts++;
-        if ($this->startFailure !== null) {
-            throw $this->startFailure;
-        }
-        return new BrowserStartResult(9405, null, 0.0);
-    }
-
-    /**
-     * Counts the detach and fails it when scripted to.
-     */
-    public function stop(): void
-    {
-        $this->stops++;
-        if ($this->stopFailure !== null) {
-            throw $this->stopFailure;
-        }
-    }
-}

@@ -394,8 +394,9 @@ class RunTest extends AbstractActionDeferred implements iCanBeCalledFromCLI
 
             // --- Step 5: reserve the browser session (late, on purpose) ---
             // The manager reserves whatever a session of its browser needs - for a local browser a port of
-            // the INTERACTIVE band, locked across processes, and its profile dir; for an attached browser
-            // the endpoint lock and the tab snapshot. Late, to keep the probe->bind race window small. The
+            // the INTERACTIVE band, locked across processes, and its profile dir (after checking the
+            // executable and sweeping abandoned profiles by age); for an attached browser the endpoint lock and
+            // the tab snapshot. Late, to keep the probe->bind race window small. The
             // lease holds it all until it is released in the resource cleanup below, so the next tester can
             // claim it.
             $lease = $coordinator->reserveSession($cwd, $behatConfig);

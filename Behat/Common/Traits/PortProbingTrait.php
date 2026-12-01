@@ -7,11 +7,12 @@ use Symfony\Component\Yaml\Yaml;
 /**
  * Shared port-band resolution and free-port probing for BDT coordinators.
  *
- * WHY A TRAIT: both RunParallel (scheduled fleet) and LocalChromeManager (the interactive session of a
- * RunTest run) must allocate collision-free Chrome remote-debugging ports on a shared server. Keeping
+ * WHY A TRAIT: both LocalChromeLaneSet (RunParallel's scheduled fleet) and LocalChromeManager (the
+ * interactive session of a RunTest run) must allocate collision-free Chrome remote-debugging ports on a
+ * shared server. Keeping
  * one implementation guarantees the two paths can never drift apart in how they read the
  * per-project override file or how they probe for a free port. The trait expects the using
- * class to provide getWorkbench() (all AbstractAction subclasses and browser managers do).
+ * class to provide getWorkbench() (the browser managers and the lane set do).
  *
  * The cross-process lock protocol a port reservation is built on lives in CrossProcessLockTrait, which
  * this trait uses: a class that needs a lock but no port takes only that one.

@@ -20,12 +20,14 @@ use PHPUnit\Framework\TestCase;
  * ISOLATION: the workbench is a stub whose installation path is a throwaway temp dir, so the port locks and
  * profile dirs of these tests never touch the real installation. The band is a single port found free at
  * set-up, set through the per-project bdt_parallel.yml override next to a throwaway behat.yml. The reap
- * itself is replaced by a recording one: process enumeration is OS-dependent and not what is tested here.
+ * itself is replaced by a recording one and the process snapshot is empty: process enumeration is
+ * OS-dependent and not what is tested here.
  */
 class LocalChromeSessionLeaseTest extends TestCase
 {
     private string $root;
     private string $behatConfig;
+    private string $executable;
     private int $port;
 
     /** @var BrowserLeaseInterface[] Leases released in tearDown, so no lock handle outlives a test */
@@ -37,6 +39,8 @@ class LocalChromeSessionLeaseTest extends TestCase
         mkdir($this->root, 0777, true);
         $this->behatConfig = $this->root . DIRECTORY_SEPARATOR . 'behat.yml';
         file_put_contents($this->behatConfig, "default: ~\n");
+        $this->executable = $this->root . DIRECTORY_SEPARATOR . 'chrome.exe';
+        file_put_contents($this->executable, '');
 
         $server = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
         $this->assertNotFalse($server, 'Could not find a free port: ' . $errstr);
@@ -72,7 +76,9 @@ class LocalChromeSessionLeaseTest extends TestCase
         $workbench = $this->createStub(WorkbenchInterface::class);
         $workbench->method('getInstallationPath')->willReturn($this->root);
         $manager = new RecordingLocalChromeManager($workbench, 'local-chrome');
-        $manager->setExecutable('chrome.exe');
+        // An existing file, absolute: reserveSession() refuses an executable that is not a file, and the
+        // profile-dir test passes a different working dir that a relative path would be resolved against.
+        $manager->setExecutable($this->executable);
         $manager->portLockPath = BdtPaths::absolute($this->root, BdtPaths::FOLDER_PORT_LOCKS)
             . DIRECTORY_SEPARATOR . 'port_' . $this->port . '.lock';
         return $manager;
@@ -168,10 +174,31 @@ class LocalChromeSessionLeaseTest extends TestCase
 
         $this->assertSame((string) $this->port, $this->reserve($this->manager())->getConfigFileKey());
     }
+
+    /**
+     * Before reserving, the session reclaims profiles abandoned by age (a hard-killed RunTest never released
+     * its interactive<port> dir), and leaves a fresh one alone - it may belong to a tester working right now.
+     */
+    public function testReserveSessionReclaimsAbandonedProfilesByAgeBeforeReserving(): void
+    {
+        $profiles = BdtPaths::ensure($this->root, BdtPaths::FOLDER_CHROME_PROFILES);
+        $abandoned = $profiles . DIRECTORY_SEPARATOR . 'interactive9999';
+        $fresh = $profiles . DIRECTORY_SEPARATOR . 'interactive9998';
+        mkdir($abandoned);
+        mkdir($fresh);
+        touch($abandoned, time() - LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS - 60);
+
+        $this->reserve($this->manager());
+
+        $this->assertDirectoryDoesNotExist($abandoned);
+        $this->assertDirectoryExists($fresh);
+        $this->assertDirectoryExists($this->root . DIRECTORY_SEPARATOR . $this->profileDirRelative());
+    }
 }
 
 /**
- * Local manager whose reap only records its arguments and whether the session's port was still locked.
+ * Local manager whose reap only records its arguments and whether the session's port was still locked, and
+ * whose process snapshot is empty.
  */
 class RecordingLocalChromeManager extends LocalChromeManager
 {
@@ -180,6 +207,15 @@ class RecordingLocalChromeManager extends LocalChromeManager
 
     /** @var array<int,array<string,mixed>> One entry per reap */
     public array $reaps = [];
+
+    /**
+     * Reports no browser processes, so the age sweep in reserveSession() never enumerates (or kills) real
+     * processes of the machine running the test; it still removes the abandoned dirs it finds.
+     */
+    protected function listChromeProcessCommandLines(): ?array
+    {
+        return [];
+    }
 
     /**
      * Records the call instead of enumerating and killing browser processes.

@@ -82,7 +82,7 @@ that were cleaned up. Harmless — informational only.
 ===== BDT parallel run configuration =====
 Lanes:    4 (limited by PARALLEL.MAX_WORKERS=4)
 Features: 27 queued, dispatched one per worker process as lanes free up
-Chrome:   headless (auto: CHROME.HEADLESS not set, workers run debugger-off)
+Browser:  local Chrome, headless, lanes on ports 9251-9300
 Lifetime: 14400 s granted (close-out reserved 120 s; stop dispatching and kill lanes at +14280 s from process start)
 Debugger: not attached
 ==========================================
@@ -94,7 +94,7 @@ Read it like this:
   it hit the configured maximum, or there simply weren't enough features to fill
   all lanes.
 - **Features** — how many feature files this run was supposed to execute.
-- **Chrome** — whether the browser was invisible (headless) or visible.
+- **Browser** — which browser the lanes used, whether it was invisible (headless) or visible, and the range of ports the lanes were given.
 - **Lifetime** — how much total time the run was granted before the scheduler
   kills it, and the moment at which the coordinator stops handing out new
   features so it still has time to write its results. `unknown` means no time

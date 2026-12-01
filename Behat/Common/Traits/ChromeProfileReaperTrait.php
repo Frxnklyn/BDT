@@ -9,10 +9,11 @@ use exface\Core\Interfaces\WorkbenchInterface;
 /**
  * Shared reaper for orphaned Chrome process trees and their profile directories.
  *
- * WHY A TRAIT: both RunParallel (scheduled fleet, lane<N> profiles) and LocalChromeManager (the
- * interactive session of a RunTest run, interactive<port> profile) launch Chrome DETACHED. A worker/child
+ * WHY A TRAIT: both LocalChromeLaneSet (RunParallel's scheduled fleet, <run_uid>_lane<N> profiles) and
+ * LocalChromeManager (the interactive session of a RunTest run, interactive<port> profile) launch Chrome
+ * DETACHED. A worker/child
  * that is hard-killed on timeout leaves its Chrome tree alive, still holding a locked profile
- * dir. Both actions therefore need the identical end-of-run cleanup: find every Chrome bound to a
+ * dir. Both paths therefore need the identical end-of-run cleanup: find every Chrome bound to a
  * given profile dir, kill the tree, then remove the dir. Keeping one implementation guarantees the
  * two paths can never drift in HOW they match a Chrome to its profile (the lane1/lane10 prefix trap
  * is easy to reintroduce) or how they remove a locked profile tree.
@@ -22,8 +23,8 @@ use exface\Core\Interfaces\WorkbenchInterface;
  * otherwise-finished run - so callers invoke them from finally blocks.
  *
  * Only reapProfileDirQuietly() needs the using class to provide getWorkbench() (for its log lines;
- * RunParallel and LocalChromeManager have it). Every other method returns its findings and leaves the logging
- * to the caller.
+ * LocalChromeLaneSet and LocalChromeManager have it). Every other method returns its findings and leaves the
+ * logging to the caller.
  *
  * @method WorkbenchInterface getWorkbench()
  */
@@ -239,7 +240,8 @@ trait ChromeProfileReaperTrait
      * Kills every Chrome bound to ONE profile dir and removes the dir - logging what happened, never throwing.
      *
      * WHY ONE METHOD: the interactive close-out (today LocalChromeManager's session lease release, for the
-     * interactive<port> profile) and RunParallel (reapLaneProfile, for one lane after each feature or kill)
+     * interactive<port> profile) and the lane set (LocalChromeLaneSet::reapLaneProfile(), formerly RunParallel's,
+     * for one lane after each feature or kill)
      * carried the same snapshot -> kill -> settle ->
      * remove sequence, including the same NULL-snapshot rule, in two copies. A fix to one (e.g. the rule that a
      * dir must not be removed when the process list could not be read) would not have reached the other.

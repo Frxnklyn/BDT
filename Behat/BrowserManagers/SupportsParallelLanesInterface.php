@@ -9,13 +9,15 @@ namespace axenox\BDT\Behat\BrowserManagers;
  * that belongs to someone else. Diagnostics and lane code therefore check for this interface
  * explicitly (e.g. BrowserDriverException when reporting the PID of a hung browser).
  *
- * Implementations also expose lane allocation configuration through BrowserLaneConfigurationInterface,
- * so a coordinator can reserve ports and clean up the correct browser image.
+ * The same capability hands RunParallel everything it needs for its lanes: an up-front check
+ * (validateForLanes()) and the run's lane set (openLaneSet()). RunParallel used to read the port band and the
+ * executable from the manager and then reserve ports, build profile dirs and reap browsers itself; all of that
+ * now stays behind these two methods, so the action knows no browser.
  *
- * LIFECYCLE: PID and port are NULL until start() succeeds and are reset by stop(); lane configuration
- * remains available before startup.
+ * LIFECYCLE: PID and port are NULL until start() succeeds and are reset by stop(); validateForLanes() and
+ * openLaneSet() work on a manager that was never started (the coordinator's manager).
  */
-interface SupportsParallelLanesInterface extends BrowserLaneConfigurationInterface
+interface SupportsParallelLanesInterface
 {
     /**
      * Supplies a process ID only for managers that own a local browser process.
@@ -28,15 +30,27 @@ interface SupportsParallelLanesInterface extends BrowserLaneConfigurationInterfa
     public function getPort(): ?int;
 
     /**
-     * Builds the generated-config fragment of one local session on the given port and profile dir.
+     * Refuses a configuration the lanes could not launch with, before the run row exists.
      *
-     * WHY ONE METHOD FOR LANES AND THE INTERACTIVE SESSION: the interactive session lease and RunParallel's
-     * lane config writer both describe a local browser by port and profile dir. Building that description in
-     * one place keeps the api_url spelling and the browser.config layout identical for both - two copies are
-     * how localhost and 127.0.0.1 drifted apart before.
+     * WHY UP FRONT: every lane would otherwise fail on the same configuration error separately, one launch
+     * failure per lane and feature, after a run row was created that then has to be closed as failed.
      *
-     * @param int    $port                Remote debugging port of the session
-     * @param string $userDataDirRelative Profile dir relative to the installation root (the manager prepends getcwd())
+     * @param string $workingDir Installation root (base of relative paths in the configuration)
+     * @throws \exface\Core\Exceptions\RuntimeException if the configuration cannot launch a lane browser
      */
-    public function buildLaneConfigFragment(int $port, string $userDataDirRelative): BrowserConfigFragment;
+    public function validateForLanes(string $workingDir): void;
+
+    /**
+     * Opens the browser side of one parallel run.
+     *
+     * WHY THE RUN UID: lane resources are named after the run that owns them, so a later run can tell the
+     * leftovers of a dead run from those of a live one, and the end-of-run cleanup touches nothing of another
+     * run. May throw if the run's browser configuration cannot be used.
+     *
+     * @param string $workingDir      Installation root (base of profile dirs and the like)
+     * @param string $behatConfigPath Absolute path of the base behat.yml (locates per-project overrides)
+     * @param string $runUid          UID of the run owning the lanes
+     * @return BrowserLaneSetInterface Set whose close() the caller must call on every exit path
+     */
+    public function openLaneSet(string $workingDir, string $behatConfigPath, string $runUid): BrowserLaneSetInterface;
 }
