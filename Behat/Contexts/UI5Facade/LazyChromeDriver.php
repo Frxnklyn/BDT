@@ -25,8 +25,9 @@ use DMore\ChromeDriver\HttpClient;
  * constructor is the only way to (re)initialise it. Re-invoking it keeps every other driver behaviour
  * exactly as shipped.
  *
- * NOTE: this relies on the parent constructor being the place that resolves the browser connection.
- * Re-check it whenever the driver's minor version is raised.
+ * NOTE: this relies on the parent constructor being the place that resolves the browser connection,
+ * and on start() matching the parent's signature. Re-check both whenever the driver version changes
+ * (even a patch release - 2.11.x added the start(): void return type).
  */
 class LazyChromeDriver extends ChromeDriver
 {
@@ -49,8 +50,13 @@ class LazyChromeDriver extends ChromeDriver
      *
      * WHY ON EVERY START: Chrome may have been restarted by the browser manager since the previous start, and
      * only a fresh resolve yields the new browser's WebSocket URL - see the class docblock.
+     *
+     * WHY ": void": newer dmore/chrome-mink-driver releases declare ChromeDriver::start(): void, and PHP
+     * refuses to load an override with an incompatible signature (fatal error before Behat starts).
+     * Declaring void here is also valid against older releases without a return type.
      */
-    public function start()
+    // Was: public function start()
+    public function start(): void
     {
         parent::__construct(...$this->deferredConstructorArgs);
         parent::start();
