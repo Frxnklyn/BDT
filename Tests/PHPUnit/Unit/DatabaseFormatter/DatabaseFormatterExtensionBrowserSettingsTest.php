@@ -4,6 +4,8 @@ namespace axenox\BDT\Tests\PHPUnit\Unit\DatabaseFormatter;
 use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
 use axenox\BDT\Behat\DatabaseFormatter\DatabaseFormatterExtension;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Config\Definition\Builder\TreeBuilder;
+use Symfony\Component\Config\Definition\Processor;
 
 /**
  * Covers the mapping of the deprecated `chrome` node onto the `browser` node.
@@ -16,7 +18,54 @@ class DatabaseFormatterExtensionBrowserSettingsTest extends TestCase
 {
     public function testWithoutAnyNodeNothingIsSelectedAndNoMessageIsReturned(): void
     {
-        $this->assertSame([null, [], []], DatabaseFormatterExtension::resolveBrowserSettings([]));
+        $this->assertSame([null, [], [], null], DatabaseFormatterExtension::resolveBrowserSettings([]));
+    }
+
+    /**
+     * The generated configs write browser.name; Behat must accept the key and default it to NULL
+     * (a direct `vendor\bin\behat` run without a generated config then uses BROWSER.DEFAULT).
+     */
+    public function testBrowserNodeAcceptsANameThatDefaultsToNull(): void
+    {
+        $tree = new TreeBuilder('database_formatter');
+        (new DatabaseFormatterExtension())->configure($tree->getRootNode());
+        $processor = new Processor();
+
+        $named = $processor->process($tree->buildTree(), [['browser' => ['name' => 'azure-chrome', 'config' => []]]]);
+        $unnamed = $processor->process($tree->buildTree(), [['browser' => ['config' => ['port' => 9301]]]]);
+
+        $this->assertSame('azure-chrome', $named['browser']['name']);
+        $this->assertNull($unnamed['browser']['name']);
+    }
+
+    /**
+     * Without a legacy node the name is handed on unchanged, with no class, no config and no message.
+     */
+    public function testBrowserNameIsPassedThrough(): void
+    {
+        $this->assertSame(
+            [null, [], [], 'azure-chrome'],
+            DatabaseFormatterExtension::resolveBrowserSettings(['browser' => ['name' => 'azure-chrome', 'config' => []]])
+        );
+    }
+
+    /**
+     * A generated config writes only browser.name for a remote browser. A legacy chrome.endpoint in the base
+     * behat.yml must not turn that into an explicit class next to the name, which the factory refuses: the
+     * name wins, the chrome node is ignored and one warning says so.
+     */
+    public function testBrowserNameWinsOverALegacyChromeEndpointAndAWarningSaysSo(): void
+    {
+        [$manager, $config, $messages, $name] = DatabaseFormatterExtension::resolveBrowserSettings([
+            'browser' => ['manager' => null, 'name' => 'azure-chrome', 'config' => []],
+            'chrome' => ['endpoint' => 'http://a:9222', 'base_url' => 'http://app/']
+        ]);
+
+        $this->assertNull($manager);
+        $this->assertSame([], $config);
+        $this->assertSame('azure-chrome', $name);
+        $this->assertCount(1, $messages);
+        $this->assertStringContainsString('ignored', $messages[0]);
     }
 
     public function testBrowserNodeIsPassedThroughUnchanged(): void
@@ -81,7 +130,7 @@ class DatabaseFormatterExtensionBrowserSettingsTest extends TestCase
     public function testChromeNodeWithOnlyEmptyValuesIsNotTreatedAsPresent(): void
     {
         $this->assertSame(
-            [null, ['port' => 9301], []],
+            [null, ['port' => 9301], [], null],
             DatabaseFormatterExtension::resolveBrowserSettings([
                 'browser' => ['manager' => null, 'config' => ['port' => 9301]],
                 'chrome' => ['port' => null, 'endpoint' => null]

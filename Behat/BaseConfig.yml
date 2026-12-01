@@ -102,9 +102,11 @@ default:
   # Save test runs to BDT database
   axenox\BDT\Behat\DatabaseFormatter\DatabaseFormatterExtension: 
     browser:
-      # Per-run defaults for direct "behat" runs; RunTest/RunParallel replace this node.
+      # Local per-run defaults for direct "behat" runs only. RunTest/RunParallel replace only
+      # browser.config (port and profile dir for a local browser, empty for a remote one) and add
+      # browser.name (the browser chosen with --browser, else BROWSER.DEFAULT).
       # The browser type and its other settings (executable, port bands, ...) come from the
-      # app-config keys BROWSER.MANAGER / BROWSER.MANAGER_CONFIG of axenox.BDT.
+      # app-config entry BROWSER.DEFINITIONS.<name> of axenox.BDT; without a name BROWSER.DEFAULT is used.
       config:
         port: 9222
         user_data_dir: 'data\axenox\BDT\ChromeUserData'

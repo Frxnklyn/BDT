@@ -13,13 +13,14 @@ use axenox\BDT\Behat\Common\LaneNaming;
 use axenox\BDT\Behat\Common\ProcessOutputDrain;
 use axenox\BDT\Behat\Common\RunOptions;
 use axenox\BDT\Behat\Common\XdebugState;
-use exface\Core\CommonLogic\UxonObject;
 use axenox\BDT\Behat\Common\Traits\ChromeProfileReaperTrait;
 use axenox\BDT\Behat\Common\Traits\FeaturePathResolverTrait;
 use axenox\BDT\Behat\Common\Traits\PortProbingTrait;
+use axenox\BDT\Behat\Common\RunConstraintPresenter;
 use axenox\BDT\Behat\Common\RunLifecycle;
 use axenox\BDT\Behat\Common\RunLogDigest;
 use axenox\BDT\Behat\Common\RunScope;
+use axenox\BDT\Exceptions\RunConstraintException;
 use exface\Core\CommonLogic\AbstractAction;
 use exface\Core\CommonLogic\Actions\ServiceParameter;
 use exface\Core\DataTypes\ComparatorDataType;
@@ -282,18 +283,48 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
     private array $portReservations = [];
 
     /**
-     * Entry point. Drives the run lifecycle once, fanning the matched features out to N workers.
+     * Entry point: runs the coordinator (runCoordinator()) and presents a constraint as NOT RUN.
      *
-     * The Phase 3 lifecycle is preserved verbatim - create run -> compute expected scope over
-     * ALL features -> finalize exactly once. The only Phase 4 change is additive: instead of one
-     * worker, we split the matched features into buckets and run a fleet concurrently. The
-     * coordinator stays the sole writer of the run row; every worker attaches to the same UID.
+     * WHY A WRAPPER: a constraint can surface before the run row exists (no scope, unknown --browser, a
+     * browser without parallel lanes) or after it (an empty scope, then wrapped with the run UID). Catching
+     * it once around the whole coordinator is the only place that sees all of them; RunConstraintPresenter
+     * decides whether it becomes a message result (web console) or stays an exception (command line, so the
+     * exit code is non-zero). Run-row semantics are untouched: an empty scope has already been finalized as
+     * failed by runCoordinator() when it arrives here.
      *
      * {@inheritDoc}
      * @see AbstractAction::perform()
      */
     protected function perform(TaskInterface $task, DataTransactionInterface $transaction): ResultInterface
     {
+        try {
+            return $this->runCoordinator($task);
+        } catch (\Throwable $e) {
+            // Not a suppression: anything that is not a constraint, and every constraint on the command
+            // line, is re-thrown unchanged by the presenter.
+            $runUid = $this->lifecycle !== null ? $this->lifecycle->getRunUid() : null;
+            return ResultFactory::createMessageResult($task, RunConstraintPresenter::presentForCurrentChannel($e, $runUid));
+        }
+    }
+
+    /**
+     * Drives the run lifecycle once, fanning the matched features out to N workers.
+     *
+     * The Phase 3 lifecycle is preserved verbatim - create run -> compute expected scope over
+     * ALL features -> finalize exactly once. The only Phase 4 change is additive: instead of one
+     * worker, we split the matched features into buckets and run a fleet concurrently. The
+     * coordinator stays the sole writer of the run row; every worker attaches to the same UID.
+     *
+     * WHY THE LIFECYCLE IS CLEARED FIRST: perform() reads it to name the run UID in a NOT RUN message, and the
+     * action object may handle more than one task; a constraint raised before this task's row exists must not
+     * be reported with the previous task's UID.
+     *
+     * @throws RunConstraintException if the request cannot be run as asked (presented by perform())
+     */
+    private function runCoordinator(TaskInterface $task): ResultInterface
+    {
+        // Cleared so a NOT RUN message of this task never names the run UID of a previous task on this object.
+        $this->lifecycle = null;
         // Anchor the self-imposed deadline to the process START, not to $runStart. WHY HERE AND NOT
         // LATER: the run row is only created after the input checks, browser manager setup and scope
         // resolution, so a deadline measured from $runStart would over-count the time this coordinator
@@ -307,9 +338,9 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // dropped from the worker command as "empty", so the run went ahead unscoped. ---
         $tags           = RunOptions::read($task, RunOptions::TAGS);
         $behatConfigArg = RunOptions::read($task, RunOptions::BEHAT_CONFIG);
-        $chromePathArg  = RunOptions::read($task, RunOptions::CHROME_PATH);
         $featureArg     = RunOptions::read($task, RunOptions::FEATURE);
         $suiteArg       = RunOptions::read($task, RunOptions::SUITE);
+        $browserName    = RunOptions::read($task, RunOptions::BROWSER);
 
         // Resolve the launcher-granted lifetime once, up front, so BOTH consumers see the same value:
         // the self-imposed deadline below and the identity-based orphan sweep further down. Refuses a
@@ -326,12 +357,9 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
 
         // At least one scope selector must be present. tags no longer has a baked-in default, so a bare
         // invocation with no --tags, --feature or --suite would run the ENTIRE test base with no filter -
-        // the "looks green but ran the wrong thing" footgun this framework exists to prevent. behat_config
-        // and chrome_path are intentionally excluded: they are infrastructure with their own resolution and
-        // loud validation, not run scope.
-        if ($tags === null && $featureArg === null && $suiteArg === null) {
-            throw new RuntimeException('Provide at least one of --tags, --feature or --suite; refusing to run the whole test base unscoped.');
-        }
+        // the "looks green but ran the wrong thing" footgun this framework exists to prevent. The guard and
+        // its wording are shared with RunTest.
+        RunScope::assertScopeGiven($tags, $featureArg, $suiteArg);
         // Validate the caller-supplied selectors before they are used, persisted or rendered anywhere.
         // HTML-encoded values first: they would otherwise end as a silent "nothing to run".
         RunScope::assertNotHtmlEncoded($tags, $suiteArg, $featureArg);
@@ -345,31 +373,20 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // feature that lies outside the selected suite happens here too, so it never leaves a run row. ---
         $this->scope = new RunScope($this->getWorkbench());
         $behatConfig = $this->scope->resolveBehatConfig($behatConfigArg, $cwd);
-        $chromePath  = (string) $chromePathArg;
         $scanRoots   = $this->scope->resolveScanRoots($behatConfig, $featureArg, $suiteArg);
 
         // A command the Test Runs console would refuse to re-run must not start a run (the rerun button would
         // answer "Command not allowed!" with no hint why), so it is refused here with the other input
         // checks - before any browser, port or run row exists. Judged on the exact command recorded below.
         $recordedFeature = $featureArg === null || $featureArg === '' ? null : $scanRoots[0];
-        $this->scope->assertRerunnable('axenox.BDT:RunParallel', $tags, $recordedFeature, $suiteArg);
+        $this->scope->assertRerunnable('axenox.BDT:RunParallel', $tags, $recordedFeature, $suiteArg, [RunOptions::BROWSER => $browserName ?? '']);
 
         // --- Create the coordinator browser manager BEFORE anything expensive or persistent happens.
-        // It is never started: it only tells the coordinator which kind of browser the lanes will get.
-        // WHY BEFORE THE RUN ROW: a remote browser cannot serve parallel lanes (all lanes
-        // would share one browser, close each other's tabs and log each other out), and that must stop
-        // the run before a run record exists that would have to be closed as failed. Capability, not
-        // class name, decides: only a manager that owns its browser process supports lanes. ---
-        $cliOverrides = $chromePathArg === null || $chromePathArg === ''
-            ? []
-            : ['executable' => $chromePathArg];
-        $coordinator = BrowserManagerFactory::create($this->getWorkbench(), new UxonObject($cliOverrides));
-        if (! $coordinator instanceof SupportsParallelLanesInterface) {
-            throw new RuntimeException(
-                'The configured browser manager (' . get_class($coordinator) . ') does not support parallel lanes. '
-                . 'Use RunTest for remote browsers, or configure BROWSER.MANAGER as a local browser manager.'
-            );
-        }
+        // It is never started: it only tells the coordinator which kind of browser the lanes will get, and
+        // it is the one place the browser name is resolved for the run (--browser, else BROWSER.DEFAULT);
+        // every lane config hands exactly that name to its Behat child. A browser without parallel lanes is
+        // refused there, before the run row exists (see createCoordinatorManager()). ---
+        $coordinator = $this->createCoordinatorManager($browserName);
         $this->coordinatorManager = $coordinator;
         $this->browserExecutable = $coordinator->getExecutable();
         self::validateCoordinatorExecutable($this->browserExecutable, $cwd);
@@ -378,12 +395,14 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // behat_command records WHAT this run executed. We store the coordinator's own resolved invocation
         // (action + scope selectors), NOT the tag string: passing $tags mislabels the column, and a parallel
         // run has no single behat command anyway - it fans out to N lane commands. The reconstructed action
-        // command is the one reproducible truth for the whole run.
+        // command is the one reproducible truth for the whole run. --browser is recorded only when given, so
+        // a run on the default keeps its former command.
         $behatCommand = $this->scope->describeInvocation(
             'axenox.BDT:RunParallel',
             $tags,
             $recordedFeature,
-            $suiteArg
+            $suiteArg,
+            [RunOptions::BROWSER => $browserName ?? '']
         );
         // The run log is opened by the lifecycle right after the row exists, so that even a coordinator
         // error BEFORE the fleet launches (e.g. a feature-file parse error) is captured under "Run summary"
@@ -466,7 +485,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                     $behatConfig,
                     self::OVERRIDE_KEY_SCHEDULED,
                     $coordinator->getPortBandScheduled(),
-                    'BROWSER.MANAGER_CONFIG port_band_scheduled'
+                    BrowserManagerFactory::describeSetting($coordinator->getBrowserName(), 'port_band_scheduled')
                 );
                 // --- Step 4b: announce the resolved run configuration BEFORE any worker starts, so the
                 // user knows what to expect (how many workers will run, whether Chrome will be visible,
@@ -489,7 +508,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                 $dispatchDeadline = $this->maxRuntimeSeconds === null
                     ? null
                     : $this->performStart + $this->maxRuntimeSeconds - self::CLOSEOUT_BUDGET_SECONDS;
-                $failures = $this->runFleet($cwd, $behatConfig, $runUid, $chromePath, $portBand, $tags, $suiteArg, $matchedFiles, $workerCount, $banner, $dispatchDeadline);
+                $failures = $this->runFleet($cwd, $behatConfig, $runUid, $portBand, $tags, $suiteArg, $matchedFiles, $workerCount, $banner, $dispatchDeadline);
             }
 
         } catch (\Throwable $e) {
@@ -582,9 +601,10 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // Thrown only now, after the run row has been logged AND finalized with the same text in error_message.
         // WHY A THROW AND NOT A MESSAGE: a run that executed nothing is a failure. A success result made the CLI
         // report green while the DB said failed, and a scheduler would have turned green too. There is no log
-        // directory to point at: runFleet never ran, so none was created.
+        // directory to point at: runFleet never ran, so none was created. It is a constraint wrapped with the
+        // run UID, so perform() shows it as a NOT RUN message in the web console and re-throws it on the CLI.
         if ($nothingToRun) {
-            throw new RuntimeException($this->lifecycle->appendRunUid(RunScope::EMPTY_SCOPE_MESSAGE));
+            throw $this->lifecycle->withRunUid(new RunConstraintException(RunScope::EMPTY_SCOPE_MESSAGE));
         }
 
         // Worker output lives in one directory per run:
@@ -646,6 +666,49 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
     }
 
     /**
+     * Creates the coordinator browser manager and refuses a browser that cannot serve parallel lanes.
+     *
+     * WHY BEFORE THE RUN ROW: a remote browser cannot serve parallel lanes (all lanes would share one
+     * browser, close each other's tabs and log each other out), and that must stop the run before a run
+     * record exists that would have to be closed as failed. Capability, not class name, decides: only a
+     * manager that owns its browser process supports lanes.
+     *
+     * WHY A CONSTRAINT AND NOT AN ERROR: nothing is broken - this browser simply cannot run what was asked.
+     * The message names the alternatives (RunTest, or the configured browsers that do support lanes), and
+     * the web console shows it as a NOT RUN message instead of a stack trace.
+     *
+     * WHY ONLY THE BROWSER NAME: the coordinator is built from the selected definition alone, with no
+     * runtime overrides. Its executable is the one the lanes use, so validateCoordinatorExecutable() checks
+     * exactly what will be launched.
+     *
+     * @param string|null $browserName --browser value, NULL for BROWSER.DEFAULT
+     * @return BrowserManagerInterface&SupportsParallelLanesInterface
+     * @throws RunConstraintException if the selected browser does not support parallel lanes, or --browser is unusable
+     */
+    private function createCoordinatorManager(?string $browserName): BrowserManagerInterface&SupportsParallelLanesInterface
+    {
+        $coordinator = BrowserManagerFactory::create($this->getWorkbench(), null, null, $browserName);
+        if ($coordinator instanceof SupportsParallelLanesInterface) {
+            return $coordinator;
+        }
+
+        $name = $coordinator->getBrowserName();
+        if ($name === null) {
+            // Legacy configuration: there are no named browsers to switch to.
+            throw new RunConstraintException(
+                'The configured browser (' . get_class($coordinator) . ') does not support parallel runs. Use RunTest for this browser.'
+            );
+        }
+        $parallelNames = BrowserManagerFactory::listParallelBrowserNames($this->getWorkbench());
+        throw new RunConstraintException(
+            'The selected browser "' . $name . '" (' . get_class($coordinator) . ') does not support parallel runs. '
+            . ($parallelNames === []
+                ? 'Use RunTest for this browser; none of the configured browsers supports parallel runs.'
+                : 'Use RunTest for this browser, or select one that does with --browser: ' . implode(', ', $parallelNames) . '.')
+        );
+    }
+
+    /**
      * No positional CLI arguments - all inputs are passed as named options (see getCliOptions()).
      *
      * {@inheritDoc}
@@ -679,8 +742,8 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                 ->setDescription('Base behat.yml the lanes import. Optional - defaults to PARALLEL.BEHAT_CONFIG, then the installation-root behat.yml. That file is written by `Behat init`, which must have been run before this action.')
                 ->setDefaultValue(null),
             (new ServiceParameter($this))
-                ->setName(RunOptions::CHROME_PATH)
-                ->setDescription('Path to chrome.exe (NOT GoogleChromePortable.exe). Optional - overrides "executable" of BROWSER.MANAGER_CONFIG for this run.')
+                ->setName(RunOptions::BROWSER)
+                ->setDescription(RunOptions::BROWSER_DESCRIPTION)
                 ->setDefaultValue(null),
             (new ServiceParameter($this))
                 ->setName(RunOptions::FEATURE)
@@ -698,9 +761,8 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      *
      * Why imports the base instead of duplicating it: the lane sits in the same directory as
      * the base config, so "imports: [behat.yml]" resolves relatively and %paths.base% stays
-     * the same as a normal run. The lane only ADDS the per-worker overrides (the browser node: port +
-     * isolated user_data_dir, and the executable only when --chrome_path was given) plus the run_uid
-     * binding for attach-mode.
+     * the same as a normal run. The lane only ADDS the per-worker overrides (the browser node: name, port
+     * and isolated user_data_dir) plus the run_uid binding for attach-mode.
      *
      * WHY THE SHARED BUILDER: interactive and lane configs must use the same browser settings and
      * serializer; hand-written lane YAML previously required every setting to be maintained twice.
@@ -713,7 +775,6 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         int $lane,
         string $runUid,
         int $port,
-        string $chromePath,
         string $importConfigName = BdtPaths::BEHAT_CONFIG_FILE_NAME
     ): string {
         // Per-lane unique identity passed DOWN to the worker. Two workers may run scenarios that
@@ -748,9 +809,6 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
             $this->coordinatorManager,
             $port,
             $userDataDirRelative,
-            $chromePath,
-            '',
-            '',
             $runUid,
             $laneId
         );
@@ -1094,7 +1152,6 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         string $cwd,
         string $behatConfig,
         string $runUid,
-        string $chromePath,
         array $portBand,
         ?string $tags,
         ?string $suite,
@@ -1158,7 +1215,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                 // won and then leaked without a release. See $portReservations for why not a local.
                 $this->portReservations[$lane] = $reservation;
                 $heldPorts[] = $port;
-                $laneConfigs[$lane] = $this->writeLaneConfig($cwd, $lane, $runUid, $port, $chromePath, $importConfigName);
+                $laneConfigs[$lane] = $this->writeLaneConfig($cwd, $lane, $runUid, $port, $importConfigName);
                 $lanePorts[$lane]   = $port;
                 $this->writeRunLog($diagLog, sprintf('DIAG setup: lane %d ready on port %d (reserved)', $lane, $port));
             } catch (\Throwable $e) {
@@ -1279,7 +1336,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                     // producing no output - until an earlier worker exits and frees a debug slot. THAT is
                     // the real "cap of 2". Disabling the debugger per worker restores true N-wide
                     // concurrency. Headless itself is decided by the worker's local manager from
-                    // BROWSER.MANAGER_CONFIG (with the debugger off, its Xdebug fallback is
+                    // the selected browser definition (with the debugger off, its Xdebug fallback is
                     // headless too). To step through a test, use the non-parallel single-worker path.
                     $callStart = microtime(true);
                     $process = Process::fromShellCommandline($cmd, $cwd, self::WORKER_ENV, null, $timeout);
@@ -1854,7 +1911,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         if ($path === null || $path === '' || ! is_file($path)) {
             throw new RuntimeException(
                 'Browser executable is not a file: ' . var_export($executable, true)
-                . '. Configure BROWSER.MANAGER_CONFIG executable or pass --chrome_path.'
+                . '. Configure "executable" in the config of the selected browser in BROWSER.DEFINITIONS.'
             );
         }
     }

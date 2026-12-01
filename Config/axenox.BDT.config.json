@@ -7,12 +7,17 @@
     "CLEANUP.DAYS_TO_KEEP": 30,
     "CLEANUP.DELETE_BATCH": 100,
     "CLEANUP.TEST_DATA_DAYS_TO_KEEP": 15,
-    "BROWSER.MANAGER": "\\axenox\\BDT\\Behat\\BrowserManagers\\LocalChromeManager",
-    "BROWSER.MANAGER_CONFIG": {
-        "executable": "data\\axenox\\BDT\\GoogleChromePortable\\App\\Chrome-bin\\chrome.exe",
-        "port_band_interactive": "9201-9250",
-        "headless": true,
-        "port_band_scheduled": "9251-9300"
+    "BROWSER.DEFAULT": "local-chrome",
+    "BROWSER.DEFINITIONS": {
+        "local-chrome": {
+            "manager": "\\axenox\\BDT\\Behat\\BrowserManagers\\LocalChromeManager",
+            "config": {
+                "executable": "data\\axenox\\BDT\\GoogleChromePortable\\App\\Chrome-bin\\chrome.exe",
+                "port_band_interactive": "9201-9250",
+                "headless": true,
+                "port_band_scheduled": "9251-9300"
+            }
+        }
     },
     "PARALLEL.MAX_WORKERS": 4,
     "PARALLEL.WORKER_TIMEOUT_SECONDS": 7200,

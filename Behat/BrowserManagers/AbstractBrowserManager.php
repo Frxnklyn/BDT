@@ -38,10 +38,29 @@ abstract class AbstractBrowserManager implements BrowserManagerInterface, Workbe
 
     /**
      * Retains the workbench because concrete managers need runtime services without depending on formatters.
+     *
+     * WHY THE BROWSER NAME IS A CONSTRUCTOR ARGUMENT AND NOT A UXON PROPERTY: the name selects the
+     * configuration, it is not part of it. As a UXON setter it could be written into a definition's
+     * "config" or a generated browser.config and contradict the entry it was read from.
+     *
+     * @param string|null $browserName Entry of BROWSER.DEFINITIONS this manager was built from; NULL on the
+     *                                 legacy configuration path or for an ad-hoc class forced by the caller
      */
-    public function __construct(private WorkbenchInterface $workbench)
+    public function __construct(private WorkbenchInterface $workbench, private ?string $browserName = null)
     {
         $this->logbook = new MarkdownLogBook('Chrome');
+    }
+
+    /**
+     * Returns the name of the browser definition this manager was built from.
+     *
+     * {@inheritDoc}
+     *
+     * @see BrowserManagerInterface::getBrowserName()
+     */
+    public function getBrowserName(): ?string
+    {
+        return $this->browserName;
     }
 
     /**
@@ -93,6 +112,10 @@ abstract class AbstractBrowserManager implements BrowserManagerInterface, Workbe
      * run record, so recording a reuse would show a phantom 0 ms start there. The pre-split
      * ChromeManager also returned early on reuse without touching the history.
      *
+     * WHY THE BROWSER NAME IS ADDED HERE: the history ends up in the chrome_info of the run record, and
+     * with several named browsers a reader must see which one a run used. The name belongs to the manager,
+     * not to one start result, so it is added once here instead of in every doStart().
+     *
      * {@inheritDoc}
      *
      * @see BrowserManagerInterface::start()
@@ -101,7 +124,7 @@ abstract class AbstractBrowserManager implements BrowserManagerInterface, Workbe
     {
         $result = $this->doStart();
         if (! $result->reused) {
-            $this->startHistory[] = $result->toHistoryEntry();
+            $this->startHistory[] = $result->toHistoryEntry() + ['browser' => $this->browserName];
         }
         return $result;
     }

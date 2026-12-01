@@ -4,6 +4,7 @@ namespace axenox\BDT\Tests\PHPUnit\Unit\Actions;
 use axenox\BDT\BDTApp;
 use axenox\BDT\Behat\Common\BdtConfig;
 use axenox\BDT\Actions\RunTest;
+use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
 use axenox\BDT\Behat\Common\RunLifecycle;
 use axenox\BDT\Behat\Common\Traits\PortProbingTrait;
 use exface\Core\CommonLogic\Workbench;
@@ -188,17 +189,26 @@ class RunTestUserSlotTest extends TestCase
     /**
      * Drives the deferred phase of a tags-only run against an attached browser until it throws.
      *
-     * WHY AN ATTACHED BROWSER SELECTED BY THE CLI ENDPOINT: it needs no executable or port band, and the CLI
-     * value selects the manager class whatever BROWSER.MANAGER says on this machine, so the run reaches the
-     * slot reservation with nothing but the arguments.
+     * WHY AN ATTACHED DEFAULT BROWSER SET IN MEMORY: it needs no executable or port band, and it replaces
+     * whatever browser this machine configures as BROWSER.DEFAULT, so the run reaches the slot reservation
+     * with nothing but the arguments.
      */
     private function runUntilItThrows(int $slots, ?\Throwable $rowFailure = null): \Throwable
     {
-        $workbench = $this->workbench([BdtConfig::TEST_USER_INTERACTIVE_SLOTS => $slots]);
+        $workbench = $this->workbench([
+            BdtConfig::TEST_USER_INTERACTIVE_SLOTS => $slots,
+            'BROWSER.DEFAULT' => 'azure-chrome',
+            'BROWSER.DEFINITIONS' => [
+                'azure-chrome' => [
+                    'manager' => RemoteChromeManager::class,
+                    'config' => ['endpoint' => 'http://localhost:9405', 'base_url' => 'http://app/']
+                ]
+            ]
+        ]);
         $method = new \ReflectionMethod(RunTest::class, 'performDeferred');
         $method->setAccessible(true);
         try {
-            foreach ($method->invoke($this->action($workbench, $rowFailure), $this->root, $this->root . DIRECTORY_SEPARATOR . 'behat.yml', '', '', '@test_7', '', 'http://localhost:9405', 'http://app/') as $ignored) {
+            foreach ($method->invoke($this->action($workbench, $rowFailure), $this->root, $this->root . DIRECTORY_SEPARATOR . 'behat.yml', '', '@test_7', '') as $ignored) {
                 // Drained only to advance the generator.
             }
         } catch (\Throwable $e) {
