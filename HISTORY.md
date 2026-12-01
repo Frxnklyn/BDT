@@ -13,6 +13,13 @@ Big points
   `BROWSER.DEFAULT`).
 - The unused `environment_vars.CHROME_API_URL` was removed from the configuration of the
   `BEHAT_TASKS` queue. Nothing read it.
+- The RunParallel startup banner (console, final message and run log) names the lanes' browser in a line
+  `Browser:  <description>, lanes on ports X-Y` (e.g. `Browser:  local Chrome, headless, lanes on ports
+  9251-9300`); before, the same value stood in a line labelled `Chrome:`. Anything that parses the banner
+  must look for `Browser:`.
+- RunTest checks the configured browser executable before it reserves a port: a path that is not a file
+  stops the run with `Browser executable is not a file: ...` under its run UID, the same message RunParallel
+  gives before its run row. Before, the bad path surfaced only as a launch failure inside the Behat output.
 
 BREAKING changes
 

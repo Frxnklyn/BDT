@@ -240,8 +240,8 @@ trait ChromeProfileReaperTrait
      * Kills every Chrome bound to ONE profile dir and removes the dir - logging what happened, never throwing.
      *
      * WHY ONE METHOD: the interactive close-out (today LocalChromeManager's session lease release, for the
-     * interactive<port> profile) and the lane set (LocalChromeLaneSet::reapLaneProfile(), formerly RunParallel's,
-     * for one lane after each feature or kill)
+     * interactive<port> profile) and the lane set (LocalChromeLaneSet::reapLaneProfile(), for one lane after
+     * each feature or kill)
      * carried the same snapshot -> kill -> settle ->
      * remove sequence, including the same NULL-snapshot rule, in two copies. A fix to one (e.g. the rule that a
      * dir must not be removed when the process list could not be read) would not have reached the other.

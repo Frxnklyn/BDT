@@ -43,7 +43,7 @@ use exface\Core\Exceptions\RuntimeException;
  * openLaneSet() (a LocalChromeLaneSet) for RunParallel - and writes `port` and `user_data_dir` into the
  * generated config, from which the manager inside the Behat child is built.
  */
-class LocalChromeManager extends AbstractBrowserManager implements BrowserTabControlInterface, SupportsParallelLanesInterface
+class LocalChromeManager extends AbstractBrowserManager implements BrowserTabControlInterface, OwnsBrowserProcessInterface, SupportsParallelLanesInterface
 {
     use ChromeProfileReaperTrait;
     use PortProbingTrait;
@@ -394,11 +394,11 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     }
 
     /**
-     * Supplies the local PID required by fleet diagnostics and lane cleanup.
+     * Supplies the local PID required by diagnostics.
      *
      * {@inheritDoc}
      *
-     * @see SupportsParallelLanesInterface::getPid()
+     * @see OwnsBrowserProcessInterface::getPid()
      */
     public function getPid(): ?int
     {
@@ -406,11 +406,11 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     }
 
     /**
-     * Supplies the local debugging port required by lane-scoped behavior.
+     * Supplies the local debugging port required by diagnostics.
      *
      * {@inheritDoc}
      *
-     * @see SupportsParallelLanesInterface::getPort()
+     * @see OwnsBrowserProcessInterface::getPort()
      */
     public function getPort(): ?int
     {
@@ -470,8 +470,8 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * before the port is unlocked means the freed port cannot be reclaimed by another interactive run whose
      * fresh interactive<port> dir this reap would then delete. reapProfileDirQuietly() never throws.
      *
-     * WHY THE EXECUTABLE IS CHECKED FIRST: a wrong path used to surface only inside the Behat child, as a
-     * launch failure after config, log and child process existed. It is the same check RunParallel runs before
+     * WHY THE EXECUTABLE IS CHECKED FIRST: otherwise a wrong path would surface only inside the Behat child, as
+     * a launch failure after config, log and child process existed. It is the same check RunParallel runs before
      * its run row (validateForLanes()), so both actions refuse the same configurations with the same message.
      *
      * WHY THE AGE SWEEP RUNS HERE: a hard-killed RunTest (the release never ran) leaves its Chrome and its
@@ -575,7 +575,7 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * turning one configuration error into a separate launch failure in every lane or in the Behat child.
      *
      * WHY ONE METHOD: RunParallel (validateForLanes()) and RunTest (reserveSession()) must refuse exactly the
-     * same paths with the same message; the check used to live in RunParallel alone.
+     * same paths with the same message.
      *
      * @throws RuntimeException if the configured executable is empty or not a file
      */
@@ -652,14 +652,11 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     }
 
     /**
-     * Supplies the interactive port band so reserveSession() searches the window the manager config defines.
+     * Returns the configured UXON property `port_band_interactive`, or its default `9201-9251`.
      *
-     * WHY HERE: the band is part of the local manager's configuration (its browser definition), and a
-     * remote manager has no ports at all, so it is read from the manager instead of from app-config keys.
-     *
-     * WHY PUBLIC WITHOUT AN INTERFACE: no action reads it any more (BrowserLaneConfigurationInterface is
-     * gone); it stays public as the readable result of the configuration resolution, which the factory and
-     * manager tests assert on.
+     * WHY A PUBLIC GETTER: it is the read accessor of a UXON property, the normal ExFace pairing with
+     * setPortBandInteractive(). Inside the manager, reserveSession() reads the band through it, so the default
+     * is applied in exactly one place.
      */
     public function getPortBandInteractive(): string
     {
@@ -667,9 +664,10 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     }
 
     /**
-     * Supplies the scheduled port band so the run's lane set allocates its lane ports from the configured window.
+     * Returns the configured UXON property `port_band_scheduled`, or its default `9251-9300`.
      *
-     * WHY PUBLIC WITHOUT AN INTERFACE: see getPortBandInteractive().
+     * WHY A PUBLIC GETTER: the read accessor of a UXON property, paired with setPortBandScheduled(). openLaneSet()
+     * hands it to the run's lane set as the fallback band, so the default is applied in exactly one place.
      */
     public function getPortBandScheduled(): string
     {
@@ -692,8 +690,8 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     /**
      * Describes the browser mode without a port - the common part of describe() and the lane set's banner value.
      *
-     * WHY PRIVATE: it was public on BrowserLaneConfigurationInterface for RunParallel's banner line; the lane set
-     * now builds that line and receives this text from openLaneSet().
+     * WHY PRIVATE: only this manager formats its own mode; the lane set receives the finished text from
+     * openLaneSet() and adds its port band, so the banner never shows a driver port no lane uses.
      */
     private function describeBrowserMode(): string
     {
@@ -873,11 +871,10 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     }
 
     /**
-     * Supplies the configured executable so the reaper, the lane set and the executable check agree on it.
+     * Returns the configured UXON property `executable` as written in the configuration (relative or absolute).
      *
-     * WHY PUBLIC WITHOUT AN INTERFACE: RunTest and RunParallel no longer read it - the executable check
-     * (validateForLanes(), reserveSession()) and the lane set's image name come from this manager. It stays
-     * public as the readable result of the configuration resolution, which the factory tests assert on.
+     * WHY A PUBLIC GETTER: the read accessor of a UXON property, paired with setExecutable(). Inside the manager
+     * the executable check, the launch, the lane set and the reaper's image name all read it from here.
      */
     public function getExecutable(): ?string
     {

@@ -230,7 +230,7 @@ workerCount = max(1, min(PARALLEL.MAX_WORKERS, number of matched features))
 
 The banner printed before anything starts states the lane count *and the reason for it*, the lanes'
 browser (line `Browser:  <BrowserLaneSetInterface::describe()>`, e.g.
-`Browser:  local Chrome, headless, lanes on ports 9251-9300` - formerly `Chrome:   ...`), and whether a
+`Browser:  local Chrome, headless, lanes on ports 9251-9300`), and whether a
 debugger is attached. `describe()` resolves the scheduled band on first use (including the
 `bdt_parallel.yml` override), so a malformed band still fails here, as a coordinator error, before any
 lane. It is purely informational, and it is echoed again
@@ -490,22 +490,21 @@ so nothing can be proven dead, and only the age-based (mtime) sweep reclaims any
 RunParallel holds no browser resource itself. Everything below - lane ports and their locks, lane profile
 dirs, the per-feature reap, the startup sweeps and the end-of-run cleanup - belongs to the run's lane set:
 
-| Interface | Local implementation | Former RunParallel member |
-|---|---|---|
-| `SupportsParallelLanesInterface::validateForLanes()` | `LocalChromeManager` (private `assertExecutableIsFile()`, also called by `reserveSession()`) | `validateCoordinatorExecutable()` |
-| `SupportsParallelLanesInterface::openLaneSet()` | `LocalChromeManager` → `new LocalChromeLaneSet(...)` | - (`$browserExecutable`, `getBrowserExecutable()`) |
-| `BrowserLaneSetInterface::describe()` | `LocalChromeLaneSet` (band resolved once, key `port_band`) | `resolvePortBand(..., OVERRIDE_KEY_SCHEDULED, ...)` + `describeForParallelLanes()` |
-| `BrowserLaneSetInterface::sweepLeftovers()` | `reapProfilesOfInactiveRuns()` + `reapStaleChromeProfiles()` on `chromeProfilesRoot()` | the same calls in `runCoordinator()` |
-| `BrowserLaneSetInterface::reserveLane()` | `reserveFreePort()` with `$heldPorts`, `$portReservations`, `laneProfileDir()`, `laneProfileSegments()`, `ensureLaneProfileDir()` | the same members of RunParallel |
-| `BrowserLaneSetInterface::close()` | `cleanupLaneChromes()`, then `releaseLanePortReservations()` | the two guarded calls in the coordinator's `finally` |
-| `BrowserLaneLeaseInterface::prepareForFeature()` | `ensureLaneProfileDir()` | `ensureLaneProfileDir()` |
-| `BrowserLaneLeaseInterface::resetAfterFeature()` | `reapLaneProfile()` (`LANE_REAP_SETTLE_MICROSECONDS`) | `reapLaneProfile()` |
-| `BrowserLeaseInterface::release()` (one lane, early) | reap the lane dir, then `releaseLanePortReservation()` | `releaseLanePortReservations($lane)` (unlock only) |
+| Interface | Local implementation (`LocalChromeManager` / `LocalChromeLaneSet`) |
+|---|---|
+| `SupportsParallelLanesInterface::validateForLanes()` | `LocalChromeManager`, private `assertExecutableIsFile()` - also called by `reserveSession()` |
+| `SupportsParallelLanesInterface::openLaneSet()` | `LocalChromeManager` creates a `LocalChromeLaneSet` with its band, executable, mode text and config fragment builder |
+| `BrowserLaneSetInterface::describe()` | browser mode + scheduled band (key `port_band`, resolved once on first use) |
+| `BrowserLaneSetInterface::sweepLeftovers()` | `reapProfilesOfInactiveRuns()` (only with a list of active runs) + `reapStaleChromeProfiles()` on `chromeProfilesRoot()` |
+| `BrowserLaneSetInterface::reserveLane()` | `reserveFreePort()` with `$heldPorts`, recorded in `$portReservations`; `laneProfileDir()` / `laneProfileSegments()`; `ensureLaneProfileDir()` |
+| `BrowserLaneSetInterface::close()` | `cleanupLaneChromes()`, then `releaseLanePortReservations()`; never throws, idempotent |
+| `BrowserLaneLeaseInterface::prepareForFeature()` | `ensureLaneProfileDir()` |
+| `BrowserLaneLeaseInterface::resetAfterFeature()` | `reapLaneProfile()` (`LANE_REAP_SETTLE_MICROSECONDS`); never throws |
+| `BrowserLeaseInterface::release()` (one lane, early) | reap the lane dir, then `releaseLanePortReservation()` |
 
 The lane lease class is the generic `BrowserLaneLease`, which wraps a `BrowserSessionLease` (labelled release
-steps) and guarantees that `resetAfterFeature()` never throws. Lock, profile and lane config names are
-unchanged, so the identity sweep of a run started before the move still recognizes the dirs of one started
-after it.
+steps) and guarantees that `resetAfterFeature()` never throws. Lock and profile names are a contract between
+runs: the identity sweep of one run must recognize the dirs of another, so they must not change.
 
 ### Chrome ports
 
@@ -535,8 +534,8 @@ every login fails.
 The directory is **deleted after every feature run and recreated before the next one**, so the next
 feature in that slot cannot inherit a locked `ProcessSingleton` file or a half-written profile.
 
-The path is built by **one** helper (`LocalChromeLaneSet::laneProfileDir()`, formerly
-`RunParallel::laneProfileDir()`; the name comes from `LaneNaming::laneId()`). This is not style: when the directory
+The path is built by **one** helper (`LocalChromeLaneSet::laneProfileDir()`, from `laneProfileSegments()`,
+which also gives the relative config value; the name comes from `LaneNaming::laneId()`). This is not style: when the directory
 became run-scoped, only the writer was updated and the two reapers kept building the old fixed
 `laneN` name. They matched nothing, killed nothing, and — because removing a non-existent directory
 reports success — reported success while silently doing nothing. Every Chrome tree leaked from that
@@ -687,7 +686,7 @@ keep running (10) / stalled (102).
 | `PARALLEL.WORKER_TIMEOUT_SECONDS` | 1800 | Total wall-clock ceiling per feature (RunParallel) and per run (RunTest). `0` or negative disables, for both. Trade-off: the fleet is still protected by its idle timeout, but RunTest has none - with `0` a hung RunTest keeps its port, test-user slot and run row until it is killed by hand |
 | `PARALLEL.WORKER_IDLE_TIMEOUT_SECONDS` | 600 | Idle ceiling per feature. `0` disables |
 | `BROWSER.DEFAULT` | `local-chrome` | Name of the `BROWSER.DEFINITIONS` entry used when `--browser` is not given. Naming a missing entry is a ConfigException |
-| `BROWSER.DEFINITIONS` | `local-chrome`: local manager, executable, headless `true` and port bands | Named browsers. Each entry: `manager` (class) and `config` (its UXON: `executable`, `headless`, `port_band_interactive`, `port_band_scheduled` for the local manager). Names match `^[a-z0-9][a-z0-9_-]*$`. Only the selected entry is validated. A higher scope replaces the whole object - list every browser. RunParallel requires an entry whose manager owns its browser process (supports parallel lanes) |
+| `BROWSER.DEFINITIONS` | `local-chrome`: local manager, executable, headless `true` and port bands | Named browsers. Each entry: `manager` (class) and `config` (its UXON: `executable`, `headless`, `port_band_interactive`, `port_band_scheduled` for the local manager). Names match `^[a-z0-9][a-z0-9_-]*$`. Only the selected entry is validated. A higher scope replaces the whole object - list every browser. RunParallel requires an entry whose manager supports parallel lanes (`SupportsParallelLanesInterface`) |
 
 > The legacy keys `BROWSER.MANAGER`, `BROWSER.MANAGER_CONFIG`, `PARALLEL.CHROME_PATH`, `PARALLEL.CHROME_HEADLESS`,
 > `PARALLEL.PORT_BAND_INTERACTIVE`, `PARALLEL.PORT_BAND_SCHEDULED` and `REMOTE.*` still work exactly as before
@@ -699,11 +698,11 @@ keep running (10) / stalled (102).
 > Legacy local values override the shipped local defaults in that case; a legacy remote
 > endpoint selects the remote manager without importing those local defaults. The coordinator checks
 > (`validateForLanes()`) that the executable is a file, resolving relative paths against the installation
-> root, before the run row; RunTest's `reserveSession()` runs the same check. `SupportsParallelLanesInterface`
-> no longer extends a configuration interface (`BrowserLaneConfigurationInterface` was removed): no action
-> reads the bands or the executable any more. `LocalChromeManager::getPortBandInteractive()`,
-> `getPortBandScheduled()` and `getExecutable()` stay public on the class only, as the readable result of
-> the configuration resolution. The coordinator banner shows the lane set's description, including the
+> root, before the run row; RunTest's `reserveSession()` runs the same check. No action reads the bands or the
+> executable: `LocalChromeManager::getPortBandInteractive()`, `getPortBandScheduled()` and `getExecutable()`
+> are the read accessors of the manager's UXON properties, used inside the manager. Process ownership
+> (`getPid()`, `getPort()`, for diagnostics) is `OwnsBrowserProcessInterface`, separate from
+> `SupportsParallelLanesInterface`. The coordinator banner shows the lane set's description, including the
 > resolved scheduled band (with a `bdt_parallel.yml` override), rather than the driver's default port; the
 > same lane set reserves the lanes.
 

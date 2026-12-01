@@ -3,39 +3,40 @@ namespace axenox\BDT\Tests\PHPUnit\Unit\BrowserManagers;
 
 use axenox\BDT\Behat\BrowserManagers\BrowserLaneLeaseInterface;
 use axenox\BDT\Behat\BrowserManagers\BrowserLaneSetInterface;
-use axenox\BDT\Behat\BrowserManagers\BrowserManagerFactory;
 use axenox\BDT\Behat\BrowserManagers\LocalChromeManager;
 use axenox\BDT\Behat\BrowserManagers\ProcessHosts\ProcessHostFactory;
 use axenox\BDT\Behat\BrowserManagers\ProcessHosts\ProcessHostInterface;
 use axenox\BDT\Behat\Common\BdtPaths;
 use axenox\BDT\Behat\Common\LaneNaming;
-use exface\Core\CommonLogic\Workbench;
+use exface\Core\CommonLogic\UxonObject;
 use exface\Core\Exceptions\RuntimeException;
+use exface\Core\Interfaces\WorkbenchInterface;
 use PHPUnit\Framework\TestCase;
 
 /**
  * Covers the lanes a local browser reserves for RunParallel: ports, port locks, profile dirs, the per-feature
  * reset, the startup sweeps and the end-of-run close.
  *
- * WHY: this logic moved out of RunParallel into LocalChromeLaneSet. The names must stay as they were (port
- * locks, <run_uid>_lane<N> profile dirs), every lane Chrome of the run must be gone before any lane port is
- * unlocked - otherwise another run takes the port and meets our dying browser - and a lane that fails or is
- * given back early must not keep its port locked.
+ * WHY: the names are a contract between runs (port locks, <run_uid>_lane<N> profile dirs), every lane Chrome of
+ * the run must be gone before any lane port is unlocked - otherwise another run takes the port and meets our
+ * dying browser - and a lane that fails or is given back early must not keep its port locked.
  *
- * ISOLATION: the workbench is a real, unstarted one and the manager comes from BrowserManagerFactory with the
- * installation's own BROWSER.DEFAULT - no browser settings are set by hand, so the scheduled band is the one
- * the fleet really uses. Port locks therefore live in the installation's lock dir, exactly where the fleet
- * takes them; the run UID is unique per test, and every set is closed in tearDown. Lane profile dirs live
- * below a throwaway working dir. The manager's process host is replaced by a recording one that reports a
- * scripted process list and records kills instead of executing them, so no process of the machine running
- * the test is enumerated or killed; dir removal is delegated to the real host.
+ * ISOLATION: the manager is built directly with explicit UXON and a private scheduled band (BAND) far from the
+ * shipped bands and from Chrome's default 9222, so the test neither depends on this installation's browser
+ * configuration nor competes with a real fleet for ports. The workbench is a stub whose installation path is a
+ * throwaway dir, so port locks and lane profile dirs never touch the real installation; every set is closed in
+ * tearDown. The manager's process host is replaced by a recording one that reports a scripted process list and
+ * records kills instead of executing them, so no process of the machine running the test is enumerated or
+ * killed; dir removal is delegated to the real host.
  */
 class LocalChromeLaneSetTest extends TestCase
 {
+    private const BAND_START = 59100;
+    private const BAND_END = 59109;
+
     private string $root;
     private string $behatConfig;
     private string $runUid;
-    private ?Workbench $workbench = null;
     private ?RecordingProcessHost $processHost = null;
 
     /** @var BrowserLaneSetInterface[] Sets closed in tearDown, so no lock handle outlives a test */
@@ -68,18 +69,18 @@ class LocalChromeLaneSetTest extends TestCase
     }
 
     /**
-     * The installation's default browser, built by the factory, with the recording process host.
+     * A local manager with explicit UXON and the test band, using the recording process host.
      */
     private function manager(): LocalChromeManager
     {
-        $this->workbench = new Workbench([
-            'SERVER.INSTALLATION_NAME' => 'bdt-lane-set-unit-test',
-            'DEBUG.LIVE_CLASS_AUTOLOADER' => false
-        ]);
-        $manager = BrowserManagerFactory::create($this->workbench);
-        if (! $manager instanceof LocalChromeManager) {
-            $this->markTestSkipped('BROWSER.DEFAULT of this installation is not a local browser: ' . get_class($manager));
-        }
+        $workbench = $this->createStub(WorkbenchInterface::class);
+        $workbench->method('getInstallationPath')->willReturn($this->root);
+        $manager = new LocalChromeManager($workbench, 'local-chrome');
+        $manager->importUxonObject(new UxonObject([
+            'executable' => 'chrome.exe',
+            'headless' => true,
+            'port_band_scheduled' => self::BAND_START . '-' . self::BAND_END
+        ]));
         $this->processHost = new RecordingProcessHost(ProcessHostFactory::createForCurrentOs());
         (new \ReflectionProperty(LocalChromeManager::class, 'chromeProfileProcessHost'))->setValue($manager, $this->processHost);
         return $manager;
@@ -107,7 +108,7 @@ class LocalChromeLaneSetTest extends TestCase
      */
     private function isLocked(int $port): bool
     {
-        $path = BdtPaths::absolute($this->workbench->getInstallationPath(), BdtPaths::FOLDER_PORT_LOCKS)
+        $path = BdtPaths::absolute($this->root, BdtPaths::FOLDER_PORT_LOCKS)
             . DIRECTORY_SEPARATOR . 'port_' . $port . '.lock';
         if (! is_file($path)) {
             return false;
@@ -126,10 +127,9 @@ class LocalChromeLaneSetTest extends TestCase
      *
      * @return int[]
      */
-    private function lockedPortsOfBand(LocalChromeManager $manager): array
+    private function lockedPortsOfBand(): array
     {
-        [$start, $end] = array_map('intval', explode('-', $manager->getPortBandScheduled()));
-        return array_values(array_filter(range($start, $end), fn(int $port) => $this->isLocked($port)));
+        return array_values(array_filter(range(self::BAND_START, self::BAND_END), fn(int $port) => $this->isLocked($port)));
     }
 
     /**
@@ -142,7 +142,7 @@ class LocalChromeLaneSetTest extends TestCase
         $set = $this->openSet($manager);
         $first = $set->reserveLane(1);
         $second = $set->reserveLane(2);
-        [$start, $end] = array_map('intval', explode('-', $manager->getPortBandScheduled()));
+        [$start, $end] = [self::BAND_START, self::BAND_END];
 
         $this->assertNotSame($this->port($first), $this->port($second));
         foreach ([1 => $first, 2 => $second] as $lane => $lease) {
@@ -264,7 +264,7 @@ class LocalChromeLaneSetTest extends TestCase
         mkdir($blocked);
         file_put_contents($blocked . DIRECTORY_SEPARATOR . 'data', 'not a directory');
         $set = $this->openSet($manager, $blocked);
-        $lockedBefore = $this->lockedPortsOfBand($manager);
+        $lockedBefore = $this->lockedPortsOfBand();
 
         try {
             $set->reserveLane(1);
@@ -273,7 +273,7 @@ class LocalChromeLaneSetTest extends TestCase
             $this->assertStringContainsString('Could not create BDT directory', $e->getMessage());
         }
 
-        $this->assertSame($lockedBefore, $this->lockedPortsOfBand($manager));
+        $this->assertSame($lockedBefore, $this->lockedPortsOfBand());
     }
 
     /**

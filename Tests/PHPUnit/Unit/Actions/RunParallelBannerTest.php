@@ -10,9 +10,8 @@ use PHPUnit\Framework\TestCase;
 /**
  * Keeps the coordinator banner aligned with the actual scheduled lane range.
  *
- * WHY THROUGH A LANE SET: RunParallel no longer resolves the band itself; its banner prints whatever the run's
- * lane set describes. The test therefore opens a real lane set next to a project override, exactly as
- * runCoordinator() does, and checks the line the banner shows.
+ * WHY THROUGH A LANE SET: the banner prints whatever the run's lane set describes, so the test opens a real
+ * lane set next to a project override, exactly as runCoordinator() does, and checks the line the banner shows.
  */
 class RunParallelBannerTest extends TestCase
 {

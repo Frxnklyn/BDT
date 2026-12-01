@@ -5,11 +5,11 @@ namespace axenox\BDT\Behat\BrowserManagers;
  * The browser side of ONE parallel run: every lane's browser resources, the startup sweeps and the end-of-run
  * cleanup - what SupportsParallelLanesInterface::openLaneSet() hands to RunParallel.
  *
- * WHY IT EXISTS: RunParallel used to own the lane ports (band, cross-process locks, the in-process "held"
- * list), the lane profile dirs, the per-feature reap, the end-of-run Chrome cleanup and both startup sweeps -
- * all of it local-Chrome knowledge inside an action whose job is the feature queue. The set moves that
- * knowledge to the browser manager, so the action only asks generic questions: what to print, what the sweeps
- * found, give me a lane, and clean everything up.
+ * WHY IT EXISTS: lane ports (band, cross-process locks, the in-process "held" list), lane profile dirs, the
+ * per-feature reap, the end-of-run cleanup and the startup sweeps are knowledge of one kind of browser, while
+ * RunParallel's job is the feature queue. Keeping that knowledge with the browser manager lets the action ask
+ * only generic questions: what to print, what the sweeps found, give me a lane, and clean everything up - so
+ * a new kind of browser needs no change in the action.
  *
  * WHY A SET AND NOT ONLY LANE LEASES: some cleanup is about the whole run, not one lane - the end-of-run
  * cleanup takes ONE process snapshot for all lanes, and it must finish for every lane before the first lane

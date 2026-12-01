@@ -16,10 +16,10 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\Process\Process;
 
 /**
- * Pins how RunParallel drives its lanes through the lane set, now that it holds no browser resources itself.
+ * Pins how RunParallel drives its lanes through the lane set, which holds every browser resource of the lanes.
  *
- * WHY: the lane ports, profile dirs and reaps moved into the browser manager's lane set; what stays in the
- * action is WHEN it calls the set - and those moments are the ones that used to leak browsers and ports: a
+ * WHY: what stays in the action is WHEN it calls the set - and those moments decide whether browsers and ports
+ * leak: a
  * lane whose setup fails must be given back at once and the run must go on (or record every feature as never
  * started), and a hung lane's browser must be freed before anything is written to the DB-backed logger.
  *

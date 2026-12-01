@@ -14,16 +14,16 @@ use exface\Core\Interfaces\WorkbenchInterface;
  * run-scoped profile dirs "<run_uid>_lane<N>", the per-feature reap, the startup sweeps and the end-of-run
  * cleanup.
  *
- * WHY A CLASS OF ITS OWN: this is the lane half of the former RunParallel, moved here unchanged so the action
+ * WHY A CLASS OF ITS OWN: it keeps every browser resource of the lanes out of RunParallel, so the action
  * knows no browser (see BrowserLaneSetInterface). It is not part of LocalChromeManager because that class is
- * already the launch and recovery logic of ONE browser; the lane set is about many browsers of one run and
+ * the launch and recovery logic of ONE browser; the lane set is about many browsers of one run and
  * carries its own state (held ports, lane reservations). LocalChromeManager creates it in openLaneSet() and
  * hands over what only the manager knows: its configured band, executable, browser description and the one
  * config fragment builder it shares with its interactive session.
  *
- * NAMES ARE UNCHANGED from the RunParallel implementation (port locks "port_<n>", profile dirs via LaneNaming
- * and BdtPaths), so the identity sweep of a run started before this move still recognizes the dirs of a run
- * started after it, and vice versa.
+ * NAMES ARE A CONTRACT BETWEEN RUNS (port locks "port_<n>", profile dirs via LaneNaming and BdtPaths): the
+ * identity sweep of one run must recognize the dirs another run created, and a lock must mean the same port
+ * to every process, so these names must never change.
  */
 final class LocalChromeLaneSet implements BrowserLaneSetInterface
 {
@@ -47,9 +47,9 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
     /**
      * The resolved [start, end] scheduled band, NULL until first needed.
      *
-     * WHY LAZY: the band used to be resolved by RunParallel only once the scope was known to be non-empty,
-     * right before the banner. Resolving it when the set is opened would move the override-file read, its
-     * log line and a malformed-override failure in front of the sweeps and into empty-scope runs.
+     * WHY LAZY: RunParallel needs the band only once the scope is known to be non-empty, right before the
+     * banner. Resolving it when the set is opened would put the override-file read, its log line and a
+     * malformed-override failure in front of the sweeps and into empty-scope runs.
      *
      * @var int[]|null
      */
@@ -192,13 +192,12 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
      * port ours from selection until the set is closed, which is well past the moment Chrome binds it.
      *
      * WHY A RUN-SCOPED PROFILE DIR: the name is prefixed with the run UID so no two runs ever share a profile
-     * directory. A fixed "laneN" was reused across runs, and because the scheduled fleet runs as NT
-     * AUTHORITY\SYSTEM while interactive/web runs run as a different account (e.g. SDREXF2\wampuser), a later
-     * run would open a laneN profile that an earlier run of a DIFFERENT Windows account had created. Chrome
-     * then could not decrypt that profile's DPAPI-protected state (encrypted under the other account's key)
-     * and could not acquire the per-profile ProcessSingleton lock (Windows sharing violation, error 32), so it
-     * aborted on launch and every login failed. A run-scoped directory guarantees each launch gets a clean
-     * profile created and owned by the account actually running the fleet.
+     * directory. The scheduled fleet runs as NT AUTHORITY\SYSTEM while interactive/web runs run as a different
+     * account (e.g. SDREXF2\wampuser). With a fixed "laneN" name a later run would open a profile that a run of
+     * a DIFFERENT Windows account had created; Chrome then cannot decrypt that profile's DPAPI-protected state
+     * (encrypted under the other account's key) and cannot acquire the per-profile ProcessSingleton lock
+     * (Windows sharing violation, error 32), so it aborts on launch and every login fails. A run-scoped
+     * directory guarantees each launch gets a clean profile created and owned by the account running the fleet.
      *
      * WHY THE PORT IS GIVEN BACK AT ONCE WHEN THE PROFILE DIR FAILS: the caller gets no lease from a failed
      * reservation and so could never release it; a lane that will never run must not keep a port locked away
@@ -229,11 +228,10 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
         try {
             // IMPORTANT: the config value must stay RELATIVE - the local manager prepends getcwd().
             // An absolute path would be double-prepended and make Chrome fall back to the real default
-            // profile. It is DERIVED from the absolute path rather than rebuilt by hand: two independent
-            // constructions of the same path are exactly how the reapers drifted away from the profile
-            // dir they were supposed to clean up.
+            // profile. Both forms come from laneProfileSegments(): two independent constructions of the
+            // same path are exactly how a reaper drifts away from the profile dir it must clean up.
             $profileDirAbsolute = $this->laneProfileDir($lane);
-            $profileDirRelative = ltrim(substr($profileDirAbsolute, strlen($this->workingDir)), DIRECTORY_SEPARATOR);
+            $profileDirRelative = BdtPaths::relative(...$this->laneProfileSegments($lane));
             $this->ensureLaneProfileDir($lane);
             $fragment = ($this->fragmentBuilder)($port, $profileDirRelative);
         } catch (\Throwable $e) {
@@ -363,12 +361,11 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
     /**
      * Builds the absolute profile dir of one lane of this run - the single source of truth for the path.
      *
-     * WHY A HELPER: the path was previously rebuilt by hand in three places of RunParallel. When the dir was
-     * made run-scoped (<run_uid>_laneN, to stop cross-account DPAPI/ProcessSingleton failures), only one of
-     * them was updated; the two reapers kept building the old fixed "laneN" name. They then matched nothing,
-     * killed nothing and - because removeDirectoryTree() reports a non-existent dir as successfully removed -
-     * reported success while silently doing nothing. Every Chrome tree and profile dir of every run leaked
-     * from that point on. Routing every call site through this method makes that class of drift impossible.
+     * WHY A HELPER: this path is created, written into the lane config and DELETED by three reapers. If any
+     * of them built it on its own, a change of the name (e.g. making it run-scoped) could reach only some of
+     * them; the others would then match nothing, kill nothing and - because removeDirectoryTree() reports a
+     * non-existent dir as successfully removed - report success while every Chrome tree and profile dir leaks.
+     * Routing every call site through this method and laneProfileSegments() makes that drift impossible.
      */
     private function laneProfileDir(int $lane): string
     {
@@ -378,9 +375,10 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
     /**
      * Returns the BdtPaths segments of one lane's profile dir: the profiles folder and the lane_id.
      *
-     * WHY SEGMENTS: laneProfileDir() resolves them and ensureLaneProfileDir() creates them through
-     * BdtPaths::ensure(), which takes segments. Both reading this one list is what keeps the created and the
-     * reaped dir the same; the dir name itself comes from LaneNaming, which the orphan sweep parses back.
+     * WHY SEGMENTS: laneProfileDir() resolves them, reserveLane() turns them into the relative config value and
+     * ensureLaneProfileDir() creates them through BdtPaths::ensure(), which takes segments. All of them reading
+     * this one list is what keeps the created, the configured and the reaped dir the same; the dir name itself
+     * comes from LaneNaming, which the orphan sweep parses back.
      *
      * @return string[]
      */
@@ -452,7 +450,7 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
     private function cleanupLaneChromes(): void
     {
         try {
-            // Path comes from the single source of truth, so it can no longer drift from reserveLane().
+            // Path comes from the single source of truth, so it cannot drift from reserveLane().
             $profilesRoot = $this->chromeProfilesRoot();
             $laneDirs = glob($profilesRoot . DIRECTORY_SEPARATOR . LaneNaming::laneDirGlob($this->runUid), GLOB_ONLYDIR) ?: [];
             if ($laneDirs === []) {

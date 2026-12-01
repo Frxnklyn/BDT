@@ -2,33 +2,23 @@
 namespace axenox\BDT\Behat\BrowserManagers;
 
 /**
- * Optional capability: the manager owns a local browser process that parallel lanes must track.
+ * Optional capability: the manager can run the lanes of RunParallel.
  *
- * WHY A SEPARATE INTERFACE: PID and debugging port only exist for a browser BDT launched itself. A
- * remote browser has neither, and exposing them there would invite callers to kill or probe a process
- * that belongs to someone else. Diagnostics and lane code therefore check for this interface
- * explicitly (e.g. BrowserDriverException when reporting the PID of a hung browser).
+ * WHAT IT GIVES THE COORDINATOR: an up-front check of the configuration (validateForLanes()) and the run's lane
+ * set (openLaneSet()), which owns every browser resource of every lane - ports, profile dirs, reaping, the
+ * startup sweeps and the end-of-run cleanup. RunParallel needs nothing else from the browser, so it knows no
+ * kind of browser.
  *
- * The same capability hands RunParallel everything it needs for its lanes: an up-front check
- * (validateForLanes()) and the run's lane set (openLaneSet()). RunParallel used to read the port band and the
- * executable from the manager and then reserve ports, build profile dirs and reap browsers itself; all of that
- * now stays behind these two methods, so the action knows no browser.
+ * WHY A SEPARATE INTERFACE: not every browser can serve lanes - a remote browser is ONE browser, and lanes
+ * sharing it would close each other's tabs and log each other out. RunParallel refuses a manager without this
+ * capability before the run row exists, and BrowserManagerFactory::listParallelBrowserNames() reads it from
+ * the class to suggest alternatives. Process ownership (PID, port) is a different question and lives in
+ * OwnsBrowserProcessInterface.
  *
- * LIFECYCLE: PID and port are NULL until start() succeeds and are reset by stop(); validateForLanes() and
- * openLaneSet() work on a manager that was never started (the coordinator's manager).
+ * LIFECYCLE: both methods work on a manager that was never started (the coordinator's manager).
  */
 interface SupportsParallelLanesInterface
 {
-    /**
-     * Supplies a process ID only for managers that own a local browser process.
-     */
-    public function getPid(): ?int;
-
-    /**
-     * Supplies a debugging port only for managers that own a local browser process.
-     */
-    public function getPort(): ?int;
-
     /**
      * Refuses a configuration the lanes could not launch with, before the run row exists.
      *

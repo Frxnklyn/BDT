@@ -632,7 +632,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      * WHY BEFORE THE RUN ROW: a remote browser cannot serve parallel lanes (all lanes would share one
      * browser, close each other's tabs and log each other out), and that must stop the run before a run
      * record exists that would have to be closed as failed. Capability, not class name, decides: only a
-     * manager that owns its browser process supports lanes.
+     * manager that implements SupportsParallelLanesInterface supports lanes.
      *
      * WHY A CONSTRAINT AND NOT AN ERROR: nothing is broken - this browser simply cannot run what was asked.
      * The message names the alternatives (RunTest, or the configured browsers that do support lanes), and

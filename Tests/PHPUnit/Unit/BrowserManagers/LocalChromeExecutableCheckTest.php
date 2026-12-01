@@ -10,10 +10,9 @@ use PHPUnit\Framework\TestCase;
 /**
  * Protects the up-front executable check of the local browser without starting browsers or lanes.
  *
- * WHY HERE: the check moved from RunParallel (validateCoordinatorExecutable()) into LocalChromeManager, where
- * RunParallel reaches it through validateForLanes() and RunTest through reserveSession(). The path cases are
- * the ones RunParallel's check was tested with; the reserveSession() case pins that RunTest now refuses a bad
- * path before any port is reserved.
+ * WHY HERE: the check belongs to LocalChromeManager, where RunParallel reaches it through validateForLanes() and
+ * RunTest through reserveSession(). The reserveSession() case pins that RunTest refuses a bad path before any
+ * port is reserved.
  */
 class LocalChromeExecutableCheckTest extends TestCase
 {

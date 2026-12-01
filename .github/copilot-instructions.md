@@ -107,6 +107,7 @@ Existing shared building blocks — use them instead of reimplementing:
 | Everything browser-specific of ONE RunParallel run: up-front config check, banner value, startup sweeps, lane reservation, end-of-run cleanup (all lane browsers gone BEFORE any lane port is unlocked) | `SupportsParallelLanesInterface::validateForLanes()` / `openLaneSet()` -> `BrowserLaneSetInterface` (`describe()`, `sweepLeftovers()`, `reserveLane()`, `close()`); local: `LocalChromeLaneSet` |
 | ONE RunParallel lane: its config fragment, per-feature prepare / reset (never throws), early give-back | `BrowserLaneLeaseInterface` (`prepareForFeature()`, `resetAfterFeature()`, `release()`), implemented by `BrowserLaneLease` |
 | Age threshold of the stale-profile sweep (RunTest and RunParallel) | `LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS` |
+| PID / debugging port of a browser BDT launched itself (diagnostics only) | `OwnsBrowserProcessInterface` (`getPid()`, `getPort()`) - never assume them on `SupportsParallelLanesInterface` |
 | Lane ids, lane profile dir names, slot tokens (`<uid>_laneN`, `<uid>_interactiveN`) | `LaneNaming` |
 | Every path below `data/axenox/BDT` (logs, profiles, locks, screenshots) | `BdtPaths` |
 | Run row lifecycle: open, expected counts, run log, log dir/files, failure, finalize, run UID in messages | `RunLifecycle` |
@@ -119,7 +120,7 @@ Existing shared building blocks — use them instead of reimplementing:
 | Killing orphan Chrome / removing profile dirs / stale sweeps | `ChromeProfileReaperTrait` |
 | Kill + remove ONE profile dir, logged, never throwing | `ChromeProfileReaperTrait::reapProfileDirQuietly()` |
 | Retrying a DB write the server chose as a deadlock victim | `DeadlockRetryTrait` |
-| Lane profile directory path | `LocalChromeLaneSet::laneProfileDir()` (private; formerly `RunParallel::laneProfileDir()`) |
+| Lane profile directory path | `LocalChromeLaneSet::laneProfileDir()` (private) |
 | Feature key normalization | `RunParallel::featureKeyFromPath()` |
 | Path normalization | `FilePathDataType::normalize()` |
 | Substring helpers | `StringDataType` |
