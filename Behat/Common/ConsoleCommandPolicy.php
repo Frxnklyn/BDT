@@ -12,7 +12,7 @@ namespace axenox\BDT\Behat\Common;
  *   (Model/99_PAGE/axenox.bdt.feature-files.json) - additionally `Behat init --addApp=<alias>` and the dry run
  *   of one feature file.
  * - queuePatterns() / isAllowedByQueue(): the CLI task queue BEHAT_TASKS (Model/17_QUEUE.json) - the run
- *   command only.
+ *   command and `Behat init` (exact form), which the scheduled task runs before RunParallel.
  *
  * WHY FULL-MATCH WHITELISTS: core accepts a command as soon as ONE pattern gives a non-zero preg_match() on it -
  * a search, not a full match - and every queue command and every console command that is not
@@ -130,9 +130,11 @@ final class ConsoleCommandPolicy
     /**
      * The console's start command: `Behat init`, as an exact command without options.
      *
-     * WHY ALLOWED AT ALL: both consoles run it first, so the root behat.yml exists before a run (the actions
-     * do not run init themselves). WHY EXACT: init rewrites the root configuration; no option or trailing
-     * text is needed or accepted.
+     * WHY ALLOWED AT ALL: both consoles and the scheduled task (through the BEHAT_TASKS queue) run it first, so
+     * the root behat.yml exists before a run (the actions do not run init themselves). WHY EXACT: init rewrites
+     * the root configuration; no option or trailing text is needed or accepted - which is also what makes it
+     * safe in the queue's shell: the pattern contains no character a shell acts on and `$` with `D` refuses
+     * anything appended.
      */
     public const BEHAT_INIT_PATTERN = '#^vendor[/\\\\]bin[/\\\\]action axenox\.BDT:Behat init$#iD';
 
@@ -211,14 +213,17 @@ final class ConsoleCommandPolicy
     /**
      * Returns the patterns of the CLI task queue BEHAT_TASKS, in the order of its allowed_commands.
      *
-     * WHY ONLY THE RUN ACTIONS: the queue exists for scheduled RunTest / RunParallel runs; everything it runs
-     * goes through a shell, so nothing beyond that is allowed.
+     * WHY THE RUN ACTIONS AND INIT ONLY: the queue exists for scheduled RunTest / RunParallel runs, and the
+     * scheduled task runs `Behat init` before them, because the actions do not create the root behat.yml
+     * themselves and a server must not depend on someone having run init by hand. Everything the queue runs
+     * goes through a shell, so nothing beyond these two exact forms is allowed - in particular not init with
+     * options (`--addApp` changes the installation's configuration and has no scheduled use).
      *
      * @return string[]
      */
     public static function queuePatterns(): array
     {
-        return [self::RUN_ACTION_PATTERN];
+        return [self::RUN_ACTION_PATTERN, self::BEHAT_INIT_PATTERN];
     }
 
     /**

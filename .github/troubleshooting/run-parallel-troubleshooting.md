@@ -22,6 +22,7 @@ Each entry has four parts:
 | RunTest killed after 1800 s although `PARALLEL.WORKER_TIMEOUT_SECONDS` is `0` (meant: disabled) | [PARALLEL.WORKER_TIMEOUT_SECONDS = 0 meant two different things](#parallelworker_timeout_seconds--0-meant-two-different-things) |
 | A RunParallel started with `--tags=" "` (blank) ran unfiltered or only by `--feature`/`--suite` | [RunParallel accepted a blank --tags and then dropped it](#runparallel-accepted-a-blank---tags-and-then-dropped-it) |
 | Rerun from the Test Runs console answers "Command not allowed!" | [Consoles and the test queue only accept the BDT's own commands](#consoles-and-the-test-queue-only-accept-the-bdts-own-commands) |
+| The nightly scheduled run fails at once with `Command "vendor/bin/action axenox.BDT:Behat init" not allowed in CLI queue "axenox.BDT.BEHAT_TASKS"!` | [The scheduled task's "Behat init" was refused by the test queue](#the-scheduled-tasks-behat-init-was-refused-by-the-test-queue) |
 | A run is refused at start with "cannot be re-run from the Test Runs console" | [Consoles and the test queue only accept the BDT's own commands](#consoles-and-the-test-queue-only-accept-the-bdts-own-commands) |
 | "No feature/scenario matched the requested scope/tags - nothing was run." | [An empty scope reported success](#an-empty-scope-reported-success) |
 | Rerun starts `--tags="A&amp;&amp;B"` and ends as "no feature files matched ... Nothing to run" | [Rerun button sends HTML-encoded values](#rerun-button-sends-html-encoded-values) |
@@ -185,7 +186,7 @@ This section covers three places that execute a command string: the **rerun cons
 - **One definition for every list:** `Behat/Common/ConsoleCommandPolicy.php`. Every pattern matches the WHOLE command (`^...$`, flag `D` so `$` does not accept a trailing line break) and is a WHITELIST of characters. The lists:
   - **rerun console** (`rerunPatterns()`, copy in `Model/axenox.BDT.run/08_OBJECT_ACTION.json`): the run command and `Behat init`.
   - **feature-files console** (`featureConsolePatterns()`, copy in `Model/99_PAGE/axenox.bdt.feature-files.json`): the run command, `Behat init`, `Behat init --addApp=<app alias>` and `vendor/bin/behat "vendor/<path>.feature" --colors --dry-run`. No `git`, no `whoami`, no free `behat`.
-  - **queue `BEHAT_TASKS`** (`queuePatterns()`, copy in `Model/17_QUEUE.json`): only the run command.
+  - **queue `BEHAT_TASKS`** (`queuePatterns()`, copy in `Model/17_QUEUE.json`): the run command and `Behat init` in its exact form (no options, nothing appended) - the scheduled task (`Model/18_SCHEDULER.json`) runs `Behat init` before RunParallel, because the run actions do not create the root `behat.yml` themselves.
 - The **run command** is `vendor/bin/action axenox.BDT:RunTest` or `RunParallel` (either slash) followed only by ` --name=value` options. A bare value may contain only letters of any script (e.g. `ä ö ü ß`), digits and `@ _ . : / \ , ~ = - +`. A value in double quotes may additionally contain space, `&`, `|`, `(` and `)`. Never allowed: `"` inside a value, `%`, `!`, `;`, `$`, a backtick, `?` (a wildcard in a shell), `<`, `>`, `^`, tab, line break. **A quoted value may not end in `\` or `/`** - that closes the queue bypass above. RunTest/RunParallel record a folder path without its trailing separator, so a folder run stays repeatable.
 - `Behat init --addApp=<alias>` accepts only an app alias (`my.APP`: two or more dot-separated parts of letters, digits and `_`). The dry run accepts only a quoted path that starts with `vendor`, contains no `..` segment (a folder named exactly `..`, with either slash - dots inside a name such as `a..b` are fine) and ends in `.feature`, with exactly `--colors --dry-run`, and the executable spelled `behat` in lower case (Linux file names are case-sensitive).
 - The page's presets and buttons use these forms: "Run file" uses `--feature="vendor/<...>"` (RunTest has no positional feature argument), "Run suite"/"Run tags" quote their values, "Validate file" calls lower-case `vendor/bin/behat` with a quoted path. The "Run file" button keeps one space after its closing quote on purpose: the jEasyUI console strips every `"` from both ends of a `run_command(...)` argument, which would otherwise remove the quote that closes `--feature`; the console trims the space before it checks the command.
@@ -959,3 +960,28 @@ profile sweep (6 h, the same constant as the fleet) before it reserves its port,
 not in RunParallel. The ordering invariant "every lane browser gone before any lane port is unlocked" is
 pinned by `LocalChromeLaneSetTest::testCloseKillsAndRemovesEveryLaneOfTheRunBeforeItUnlocksAnyPort`, the
 "browser freed before the DB logger" order of `killHungLane()` by `RunParallelLaneLifecycleTest`.
+
+## The scheduled task's "Behat init" was refused by the test queue
+
+**Symptom:** The nightly scheduled test run does not start. The task in the queue `axenox.BDT.BEHAT_TASKS`
+fails right away with `Command "vendor/bin/action axenox.BDT:Behat init" not allowed in CLI queue
+"axenox.BDT.BEHAT_TASKS"!`; no test run appears on the Test Runs page.
+
+**Cause:** The scheduled task (`Model/18_SCHEDULER.json`) runs two commands: first `Behat init`, which
+writes the root `behat.yml` of the server, then `RunParallel`. RunParallel does not create that file
+itself, so on a server where nobody ran `Behat init` by hand the run had nothing to start with. The queue,
+however, only accepts commands from a fixed list (see "Consoles and the test queue only accept the BDT's
+own commands"), and that list contained the run command only - so the first command of the task was
+refused and the run never started.
+
+**What the code does now:** the queue list (`ConsoleCommandPolicy::queuePatterns()`, copy in
+`Model/17_QUEUE.json`) also accepts `vendor/bin/action axenox.BDT:Behat init` - in exactly this form,
+with either slash. It is still refused with any option (also `--addApp=...`), with any other word after
+`init`, and with anything appended (`& ...`, `; ...`, a line break), because every queue command runs in
+a shell. `ConsoleAllowListTest` checks every command of the scheduled task against the queue list, so a
+scheduler change the queue would refuse fails a test before it reaches a server.
+
+**How to recognize it again:** the queue error names a command that is not `RunTest`/`RunParallel`.
+Compare it with the list in "Consoles and the test queue only accept the BDT's own commands"; a new
+command for the scheduled task needs a pattern in `ConsoleCommandPolicy` and the same pattern in
+`Model/17_QUEUE.json`, never a wider free-text pattern.

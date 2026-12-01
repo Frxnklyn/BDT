@@ -96,7 +96,8 @@ vendor\bin\action axenox.BDT:RunTest --suite=my.APP
 - **Feature-files console** ("Edit features" page): the run command, `vendor/bin/action axenox.BDT:Behat init`,
   `vendor/bin/action axenox.BDT:Behat init --addApp=<app alias>` (e.g. `my.APP`) and
   `vendor/bin/behat "vendor/<path>.feature" --colors --dry-run` (path in double quotes, no `..` folder).
-- **Queue `BEHAT_TASKS`** (scheduled runs): the run command only.
+- **Queue `BEHAT_TASKS`** (scheduled runs): the run command and `vendor/bin/action axenox.BDT:Behat init`
+  (exactly this form, without options - the scheduled task runs it before the tests).
 
 Put a value with spaces, `&&`, `||` or
 parentheses in double quotes, e.g. `--tags="@Foo && ~@Bar"` or

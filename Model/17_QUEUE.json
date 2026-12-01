@@ -77,7 +77,8 @@
                 },
                 "error_log_level": "critical",
                 "allowed_commands": [
-                    "#^vendor[/\\\\]bin[/\\\\]action axenox\\.BDT:(?:RunTest|RunParallel)(?: --[a-z][a-z0-9_-]*=(?:\"[\\p{L}0-9@_.:\\/\\\\,~=\\-+ &|()]*(?<![\\\\/])\"|[\\p{L}0-9@_.:\\/\\\\,~=\\-+]+))*$#iDu"
+                    "#^vendor[/\\\\]bin[/\\\\]action axenox\\.BDT:(?:RunTest|RunParallel)(?: --[a-z][a-z0-9_-]*=(?:\"[\\p{L}0-9@_.:\\/\\\\,~=\\-+ &|()]*(?<![\\\\/])\"|[\\p{L}0-9@_.:\\/\\\\,~=\\-+]+))*$#iDu",
+                    "#^vendor[/\\\\]bin[/\\\\]action axenox\\.BDT:Behat init$#iD"
                 ]
             },
             "NAME": "Behat tasks"
