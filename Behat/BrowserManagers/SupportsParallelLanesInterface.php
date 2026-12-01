@@ -26,4 +26,17 @@ interface SupportsParallelLanesInterface extends BrowserLaneConfigurationInterfa
      * Supplies a debugging port only for managers that own a local browser process.
      */
     public function getPort(): ?int;
+
+    /**
+     * Builds the generated-config fragment of one local session on the given port and profile dir.
+     *
+     * WHY ONE METHOD FOR LANES AND THE INTERACTIVE SESSION: the interactive session lease and RunParallel's
+     * lane config writer both describe a local browser by port and profile dir. Building that description in
+     * one place keeps the api_url spelling and the browser.config layout identical for both - two copies are
+     * how localhost and 127.0.0.1 drifted apart before.
+     *
+     * @param int    $port                Remote debugging port of the session
+     * @param string $userDataDirRelative Profile dir relative to the installation root (the manager prepends getcwd())
+     */
+    public function buildLaneConfigFragment(int $port, string $userDataDirRelative): BrowserConfigFragment;
 }

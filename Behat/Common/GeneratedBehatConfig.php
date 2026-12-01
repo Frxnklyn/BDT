@@ -1,10 +1,7 @@
 <?php
 namespace axenox\BDT\Behat\Common;
 
-use axenox\BDT\Behat\BrowserManagers\BrowserManagerInterface;
-use axenox\BDT\Behat\BrowserManagers\ChromeDevToolsHttpClient;
-use axenox\BDT\Behat\BrowserManagers\LocalChromeManager;
-use axenox\BDT\Behat\BrowserManagers\SupportsParallelLanesInterface;
+use axenox\BDT\Behat\BrowserManagers\BrowserConfigFragment;
 use axenox\BDT\Behat\DatabaseFormatter\DatabaseFormatterExtension;
 use exface\Core\Exceptions\RuntimeException;
 use Symfony\Component\Yaml\Yaml;
@@ -17,10 +14,15 @@ final class GeneratedBehatConfig
     /**
      * Keeps the coordinator and Behat child on the same browser settings without file or process access.
      *
-     * Only per-run values are written: a local browser receives its port and isolated profile dir, an
-     * attached browser receives an empty config next to its name, and Mink uses the attached manager's
-     * application URL. Every other setting (executable, endpoint, base_url, ...) lives in the browser's
+     * Only per-run values are written: the browser manager describes them in the fragment (a local browser
+     * its port and isolated profile dir, an attached browser an empty config next to its name plus the Mink
+     * application URL). Every other setting (executable, endpoint, base_url, ...) lives in the browser's
      * definition, which the child reads itself.
+     *
+     * WHY A FRAGMENT AND NOT THE MANAGER: this class used to branch on the kind of manager and build the
+     * api_url and browser.config itself, so it had to know the local Chrome session layout and the DevTools
+     * endpoint normalization. The manager that owns that knowledge now builds the fragment; this method only
+     * places it, so a new kind of browser needs no change here.
      *
      * WHY browser.config IS ALWAYS WRITTEN: the generated config imports the base behat.yml, whose
      * browser.config carries per-run defaults for direct behat runs (port 9222, a profile dir). Behat merges
@@ -36,12 +38,13 @@ final class GeneratedBehatConfig
      * the generated config would be a second way of selecting a browser - the removed --chrome_endpoint used
      * it to force an ad-hoc browser that no definition described.
      *
+     * WHY THE Mink base_url ONLY WHEN SET: without it the base config's base_url stays in force, which is
+     * right for a browser that reaches the application the way the server does.
+     *
      * @return array<string,mixed>
      */
     public static function buildExtensions(
-        BrowserManagerInterface $coordinator,
-        int $port,
-        string $userDataDirRelative,
+        BrowserConfigFragment $browser,
         ?string $runUid = null,
         ?string $laneId = null
     ): array {
@@ -54,33 +57,17 @@ final class GeneratedBehatConfig
         // like Behat's fault instead of ours - see the lane_id check in DatabaseFormatter.
         $formatterExtension = DatabaseFormatterExtension::class;
 
-        if (! $coordinator instanceof SupportsParallelLanesInterface) {
-            $extensions = [
-                $minkExtension => [
-                    'sessions' => ['CHROME_DEBUG_API' => ['chrome' => [
-                        'api_url' => ChromeDevToolsHttpClient::normalizeEndpoint($coordinator->getApiUrl())
-                    ]]]
-                ],
-                $formatterExtension => [
-                    // Present although empty, so it replaces the base config's per-run defaults (see docblock).
-                    'browser' => ['name' => $coordinator->getBrowserName(), 'config' => []]
-                ]
-            ];
-            if ($coordinator->getBaseUrl() !== null) {
-                $extensions[$minkExtension]['base_url'] = $coordinator->getBaseUrl();
-            }
-        } else {
-            $extensions = [
-                $minkExtension => [
-                    'sessions' => ['CHROME_DEBUG_API' => ['chrome' => ['api_url' => LocalChromeManager::buildApiUrl($port)]]]
-                ],
-                $formatterExtension => [
-                    'browser' => [
-                        'name' => $coordinator->getBrowserName(),
-                        'config' => ['port' => $port, 'user_data_dir' => $userDataDirRelative]
-                    ]
-                ]
-            ];
+        $extensions = [
+            $minkExtension => [
+                'sessions' => ['CHROME_DEBUG_API' => ['chrome' => ['api_url' => $browser->getApiUrl()]]]
+            ],
+            $formatterExtension => [
+                // Present even when empty, so it replaces the base config's per-run defaults (see docblock).
+                'browser' => ['name' => $browser->getBrowserName(), 'config' => $browser->getBrowserConfig()]
+            ]
+        ];
+        if ($browser->getBaseUrl() !== null) {
+            $extensions[$minkExtension]['base_url'] = $browser->getBaseUrl();
         }
         if ($runUid !== null) {
             $extensions[$formatterExtension]['run_uid'] = $runUid;

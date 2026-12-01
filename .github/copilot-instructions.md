@@ -100,7 +100,10 @@ Existing shared building blocks — use them instead of reimplementing:
 | Browser selection (`--browser`, `BROWSER.DEFAULT`, `BROWSER.DEFINITIONS`, legacy keys), browser name lists, setting names in messages | `BrowserManagerFactory` (`create()`, `resolveClass()`, `listBrowserNames()`, `listParallelBrowserNames()`, `describeSetting()`) |
 | Which characters a recorded rerun command may contain, bare vs. quoted | `RerunCommandPolicy` (`isAllowed()`, `isBareValue()`) |
 | Behat command line + shell quoting/validation of every interpolated value | `BehatCommandBuilder` |
-| Generated interactive / lane Behat config (extensions + YAML writer) | `GeneratedBehatConfig` |
+| Generated interactive / lane Behat config (extensions + YAML writer) | `GeneratedBehatConfig` (takes a `BrowserConfigFragment`, never a manager) |
+| What a generated config needs from the browser (Mink api_url, optional base_url, `browser` name + config) | `BrowserConfigFragment` (immutable; built by the browser manager) |
+| Local browser fragment for a port + profile dir (interactive session and RunParallel lanes) | `SupportsParallelLanesInterface::buildLaneConfigFragment()` |
+| Reserving ONE interactive browser session (port/profile or endpoint lock + attach), its config file key, its console line and its cleanup | `BrowserManagerInterface::reserveSession()` -> `BrowserLeaseInterface` (`getConfigFragment()`, `getConfigFileKey()`, `describe()`, idempotent `release()`) |
 | Lane ids, lane profile dir names, slot tokens (`<uid>_laneN`, `<uid>_interactiveN`) | `LaneNaming` |
 | Every path below `data/axenox/BDT` (logs, profiles, locks, screenshots) | `BdtPaths` |
 | Run row lifecycle: open, expected counts, run log, log dir/files, failure, finalize, run UID in messages | `RunLifecycle` |
@@ -108,8 +111,8 @@ Existing shared building blocks — use them instead of reimplementing:
 | Digest of a Behat output file for the run's `log` column | `RunLogDigest` |
 | Draining a running Behat process into its log file, poll cadence | `ProcessOutputDrain` (`drain()`, `POLL_MICROSECONDS`) |
 | "Is an Xdebug debugger attached?" | `XdebugState::isDebuggerActive()` |
-| Chrome port band + free-port probing | `PortProbingTrait` |
-| Cross-process reservations (ports, slots, named locks such as an attached endpoint) | `PortProbingTrait::reserveFreePort()` / `reserveFreeSlot()` / `reserveNamedLock()` |
+| Chrome port band + free-port probing | `PortProbingTrait` (`resolvePortBand()`, `reserveFreePort()`) |
+| Cross-process reservations without a port (test-user slots, named locks such as an attached endpoint) and releasing any reservation | `CrossProcessLockTrait` (`reserveFreeSlot()`, `reserveNumberedLock()`, `reserveNamedLock()`, `releaseReservation()`) |
 | Killing orphan Chrome / removing profile dirs / stale sweeps | `ChromeProfileReaperTrait` |
 | Kill + remove ONE profile dir, logged, never throwing | `ChromeProfileReaperTrait::reapProfileDirQuietly()` |
 | Retrying a DB write the server chose as a deadlock victim | `DeadlockRetryTrait` |

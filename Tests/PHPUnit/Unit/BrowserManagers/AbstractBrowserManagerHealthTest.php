@@ -2,6 +2,7 @@
 namespace axenox\BDT\Tests\PHPUnit\Unit\BrowserManagers;
 
 use axenox\BDT\Behat\BrowserManagers\AbstractBrowserManager;
+use axenox\BDT\Behat\BrowserManagers\BrowserLeaseInterface;
 use axenox\BDT\Behat\BrowserManagers\BrowserStartResult;
 use exface\Core\Interfaces\WorkbenchInterface;
 use PHPUnit\Framework\TestCase;
@@ -98,5 +99,13 @@ class ScriptedProbeManager extends AbstractBrowserManager
     public function describe(): string
     {
         return 'scripted test browser';
+    }
+
+    /**
+     * Not used by these tests; required by BrowserManagerInterface.
+     */
+    public function reserveSession(string $workingDir, string $behatConfigPath): BrowserLeaseInterface
+    {
+        throw new \LogicException('Not used by these tests.');
     }
 }

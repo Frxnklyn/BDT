@@ -5,13 +5,17 @@ use axenox\BDT\BDTApp;
 use axenox\BDT\Actions\RunParallel;
 use axenox\BDT\Actions\RunTest;
 use axenox\BDT\Behat\BrowserManagers\BrowserManagerFactory;
+use axenox\BDT\Behat\BrowserManagers\BrowserSessionLease;
 use axenox\BDT\Behat\BrowserManagers\LocalChromeManager;
 use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
 use axenox\BDT\Behat\Common\RunScope;
+use axenox\BDT\Behat\Common\Traits\ChromeProfileReaperTrait;
+use axenox\BDT\Behat\Common\Traits\PortProbingTrait;
 use axenox\BDT\Exceptions\RunConstraintException;
 use exface\Core\CommonLogic\Workbench;
 use exface\Core\Exceptions\RuntimeException;
 use exface\Core\Interfaces\DataSources\DataTransactionInterface;
+use exface\Core\Interfaces\Log\LoggerInterface;
 use exface\Core\Interfaces\Tasks\ResultMessageStreamInterface;
 use exface\Core\Interfaces\Tasks\TaskInterface;
 use exface\Core\Interfaces\WorkbenchInterface;
@@ -245,10 +249,12 @@ class RunTestInteractiveConfigTest extends TestCase
     /**
      * A remote definition selected with --browser: the generated config hands the child its name and nothing
      * else in the browser node - no class, no endpoint, no base_url - while Mink gets the definition's
-     * application URL.
+     * application URL. The file is named after the lease's key.
      *
      * The coordinator is built the way runInteractive() builds it, from the configuration and the resolved
-     * name only; driving the whole deferred phase would need a run row and a reachable browser.
+     * name only. The lease carries the remote manager's own fragment but is not reserved through
+     * reserveSession(), which would attach to a reachable browser; driving the whole deferred phase would
+     * need a run row as well.
      */
     public function testARemoteDefinitionSelectedByNameGeneratesItsNameAndNoManager(): void
     {
@@ -259,13 +265,19 @@ class RunTestInteractiveConfigTest extends TestCase
             'browser' => 'azure-chrome'
         ]);
         $coordinator = BrowserManagerFactory::create($workbench, null, null, $arguments[5]);
+        $fileKey = 'remote_phpunit_' . bin2hex(random_bytes(4));
+        $lease = new BrowserSessionLease(
+            $coordinator->buildConfigFragment(),
+            $fileKey,
+            'phpunit lease',
+            [],
+            $this->createStub(LoggerInterface::class)
+        );
 
         $configPath = (new \ReflectionMethod(RunTest::class, 'writeInteractiveConfig'))->invoke(
             $this->action($workbench),
-            $workbench->getInstallationPath(),
             $this->behatConfig,
-            $coordinator,
-            0,
+            $lease,
             'run-uid',
             1
         );
@@ -275,9 +287,23 @@ class RunTestInteractiveConfigTest extends TestCase
             @unlink($configPath);
         }
 
+        $this->assertSame('behat_interactive_' . $fileKey . '.yml', basename($configPath));
         $this->assertSame(['name' => 'azure-chrome', 'config' => []], $extensions[self::FORMATTER]['browser']);
         $this->assertArrayNotHasKey('manager', $extensions[self::FORMATTER]['browser']);
         $this->assertSame('http://app/', $extensions['Behat\\MinkExtension']['base_url']);
+    }
+
+    /**
+     * RunTest must hold no browser knowledge of its own: ports, profile dirs and Chrome reaping belong to the
+     * browser manager behind the session lease. Pulling either trait back in is the first step of
+     * re-growing the per-browser branches the lease replaced.
+     */
+    public function testRunTestUsesNoBrowserSpecificTraits(): void
+    {
+        $traits = class_uses(RunTest::class);
+
+        $this->assertNotContains(PortProbingTrait::class, $traits);
+        $this->assertNotContains(ChromeProfileReaperTrait::class, $traits);
     }
 
     // --- constraints raised while the inputs are resolved ---

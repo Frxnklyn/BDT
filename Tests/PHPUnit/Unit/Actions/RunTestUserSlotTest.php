@@ -6,7 +6,7 @@ use axenox\BDT\Behat\Common\BdtConfig;
 use axenox\BDT\Actions\RunTest;
 use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
 use axenox\BDT\Behat\Common\RunLifecycle;
-use axenox\BDT\Behat\Common\Traits\PortProbingTrait;
+use axenox\BDT\Behat\Common\Traits\CrossProcessLockTrait;
 use exface\Core\CommonLogic\Workbench;
 use exface\Core\Exceptions\RuntimeException;
 use exface\Core\Interfaces\AppInterface;
@@ -63,7 +63,7 @@ class RunTestUserSlotTest extends TestCase
         );
 
         $this->locker = new class($this->workbench()) {
-            use PortProbingTrait;
+            use CrossProcessLockTrait;
 
             public function __construct(private WorkbenchInterface $workbench)
             {
@@ -81,7 +81,7 @@ class RunTestUserSlotTest extends TestCase
 
             public function release(array $reservation): void
             {
-                $this->releaseReservedPort($reservation);
+                $this->releaseReservation($reservation);
             }
         };
     }

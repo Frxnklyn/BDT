@@ -71,7 +71,7 @@ class GeneratedBehatConfigTest extends TestCase
      */
     public function testLocalBrowserWritesOnlyPortProfileAndName(): void
     {
-        $extensions = GeneratedBehatConfig::buildExtensions($this->local(), 9201, 'profile\\interactive9201');
+        $extensions = GeneratedBehatConfig::buildExtensions($this->local()->buildLaneConfigFragment(9201, 'profile\\interactive9201'));
 
         $this->assertSame([
             self::MINK => [
@@ -93,7 +93,7 @@ class GeneratedBehatConfigTest extends TestCase
      */
     public function testAttachedBrowserFromConfigWritesOnlyItsNameAnEmptyConfigAndNoManager(): void
     {
-        $extensions = GeneratedBehatConfig::buildExtensions($this->namedRemote(), 0, '');
+        $extensions = GeneratedBehatConfig::buildExtensions($this->namedRemote()->buildConfigFragment());
 
         $this->assertSame(['name' => 'azure-chrome', 'config' => []], $extensions[self::FORMATTER]['browser']);
         $this->assertArrayNotHasKey('manager', $extensions[self::FORMATTER]['browser']);
@@ -101,6 +101,30 @@ class GeneratedBehatConfigTest extends TestCase
         $this->assertSame('http://localhost/exface/exface/', $extensions[self::MINK]['base_url']);
         $this->assertArrayNotHasKey('run_uid', $extensions[self::FORMATTER]);
         $this->assertArrayNotHasKey('lane_id', $extensions[self::FORMATTER]);
+    }
+
+    /**
+     * The complete attached-browser extensions, key order included: building them from the manager's fragment
+     * must give exactly what the manager-based builder wrote (sessions before base_url, browser before
+     * run_uid and lane_id), so the generated YAML does not change.
+     */
+    public function testAttachedBrowserExtensionsKeepTheirExactShape(): void
+    {
+        $extensions = GeneratedBehatConfig::buildExtensions(
+            $this->namedRemote()->buildConfigFragment(), 'run-uid', 'run-uid_interactive1'
+        );
+
+        $this->assertSame([
+            self::MINK => [
+                'sessions' => ['CHROME_DEBUG_API' => ['chrome' => ['api_url' => 'http://localhost:9405']]],
+                'base_url' => 'http://localhost/exface/exface/'
+            ],
+            self::FORMATTER => [
+                'browser' => ['name' => 'azure-chrome', 'config' => []],
+                'run_uid' => 'run-uid',
+                'lane_id' => 'run-uid_interactive1'
+            ]
+        ], $extensions);
     }
 
     /**
@@ -121,7 +145,7 @@ class GeneratedBehatConfigTest extends TestCase
         $path = tempnam(sys_get_temp_dir(), 'bdt_config_');
         $this->assertNotFalse($path);
         try {
-            GeneratedBehatConfig::write($path, $baseFile, 'merge test', GeneratedBehatConfig::buildExtensions($this->namedRemote(), 0, '', 'run-uid', 'run-uid_interactive1'));
+            GeneratedBehatConfig::write($path, $baseFile, 'merge test', GeneratedBehatConfig::buildExtensions($this->namedRemote()->buildConfigFragment(), 'run-uid', 'run-uid_interactive1'));
             $generated = Yaml::parse((string) file_get_contents($path))['default']['extensions'][self::FORMATTER];
         } finally {
             unlink($path);
@@ -146,7 +170,7 @@ class GeneratedBehatConfigTest extends TestCase
     {
         $profile = "data\\axenox\\BDT\\chrome_profiles\\run's-id_lane2";
         $extensions = GeneratedBehatConfig::buildExtensions(
-            $this->local(), 9252, $profile, 'run-uid', 'run-uid_lane2'
+            $this->local()->buildLaneConfigFragment(9252, $profile), 'run-uid', 'run-uid_lane2'
         );
         $expected = [
             'imports' => ['Custom Behat.yml'],
@@ -179,8 +203,8 @@ class GeneratedBehatConfigTest extends TestCase
      */
     public function testRunAndLaneIdentitiesAreIndependentlyOptional(): void
     {
-        $runOnly = GeneratedBehatConfig::buildExtensions($this->local(), 9252, 'profile', 'run-uid');
-        $laneOnly = GeneratedBehatConfig::buildExtensions($this->local(), 9252, 'profile', null, 'lane2');
+        $runOnly = GeneratedBehatConfig::buildExtensions($this->local()->buildLaneConfigFragment(9252, 'profile'), 'run-uid');
+        $laneOnly = GeneratedBehatConfig::buildExtensions($this->local()->buildLaneConfigFragment(9252, 'profile'), null, 'lane2');
 
         $this->assertSame('run-uid', $runOnly[DatabaseFormatterExtension::class]['run_uid']);
         $this->assertArrayNotHasKey('lane_id', $runOnly[DatabaseFormatterExtension::class]);
@@ -195,7 +219,7 @@ class GeneratedBehatConfigTest extends TestCase
     public function testInteractiveRunWritesRunAndLaneIdentityUnderTheBaseConfigKey(): void
     {
         $extensions = GeneratedBehatConfig::buildExtensions(
-            $this->local(), 9201, 'profile\\interactive9201', 'run-uid', LaneNaming::interactiveLaneId('run-uid', 3)
+            $this->local()->buildLaneConfigFragment(9201, 'profile\\interactive9201'), 'run-uid', LaneNaming::interactiveLaneId('run-uid', 3)
         );
 
         $this->assertArrayHasKey(DatabaseFormatterExtension::class, $extensions);
@@ -218,7 +242,7 @@ class GeneratedBehatConfigTest extends TestCase
      */
     public function testInteractiveConfigRoundTripPreservesAllValues(): void
     {
-        $extensions = GeneratedBehatConfig::buildExtensions($this->local(), 9201, 'profile\\interactive9201');
+        $extensions = GeneratedBehatConfig::buildExtensions($this->local()->buildLaneConfigFragment(9201, 'profile\\interactive9201'));
         $path = tempnam(sys_get_temp_dir(), 'bdt_config_');
         $this->assertNotFalse($path);
         try {

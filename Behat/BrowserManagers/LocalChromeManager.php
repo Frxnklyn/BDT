@@ -1,7 +1,9 @@
 <?php
 namespace axenox\BDT\Behat\BrowserManagers;
 
+use axenox\BDT\Behat\Common\BdtPaths;
 use axenox\BDT\Behat\Common\Traits\ChromeProfileReaperTrait;
+use axenox\BDT\Behat\Common\Traits\PortProbingTrait;
 use axenox\BDT\Behat\Common\XdebugState;
 use axenox\BDT\Exceptions\ConfigException;
 use exface\Core\DataTypes\FilePathDataType;
@@ -42,10 +44,24 @@ use exface\Core\Exceptions\RuntimeException;
 class LocalChromeManager extends AbstractBrowserManager implements BrowserTabControlInterface, SupportsParallelLanesInterface
 {
     use ChromeProfileReaperTrait;
+    use PortProbingTrait;
 
     private const DEFAULT_PORT = 9222;
     private const DEFAULT_PORT_BAND_INTERACTIVE = '9201-9251';
     private const DEFAULT_PORT_BAND_SCHEDULED = '9251-9300';
+
+    // The interactive port band lives in this manager's configuration (port_band_interactive)
+    // and is DELIBERATELY separate from the scheduled band: a tester pressing the button while the
+    // nightly fleet is running must be steered into a disjoint port window, so even a probe race can
+    // only hit another interactive run - which the foreign-Chrome guard in doStart() then fails loudly.
+
+    // Per-project bdt_parallel.yml key for the interactive band. Lives NEXT TO the scheduled
+    // "port_band" key in the same override file; either may be present independently.
+    private const OVERRIDE_KEY_INTERACTIVE = 'port_band_interactive';
+
+    // Log label and settle pause of the reap when an interactive session is released.
+    private const INTERACTIVE_CLEANUP_LOG_LABEL = 'BDT interactive cleanup';
+    private const INTERACTIVE_CLEANUP_SETTLE_MICROSECONDS = 1_000_000;
 
     private ?int $pid = null;
     private ?int $port = null;
@@ -154,8 +170,8 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * @uxon-type string
      * @uxon-default 9201-9251
      * 
-     * WHY RETAINED HERE: the interactive band belongs to the local manager's configuration; RunTest
-     * reads it through getPortBandInteractive() to pick the port.
+     * WHY RETAINED HERE: the interactive band belongs to the local manager's configuration; reserveSession()
+     * reads it through getPortBandInteractive() to pick the port of a RunTest session.
      */
     public function setPortBandInteractive(string $portBand): void
     {
@@ -405,10 +421,12 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     /**
      * Builds the DevTools URL of a local Chrome on the given port - the single source of truth for it.
      *
-     * WHY STATIC AND PUBLIC: RunTest and RunParallel write the Mink api_url into the generated Behat
-     * configs before any manager instance exists for that port, while the manager itself needs the
-     * same URL at run time. Two hand-built strings would drift apart. The literal 127.0.0.1 (not
-     * "localhost") avoids the IPv6 lookup delay on Windows.
+     * WHY STATIC: the URL is needed for ports this instance does not run Chrome on. The coordinator's
+     * manager describes lane and interactive sessions (buildLaneConfigFragment()) whose Chrome is launched
+     * later by another manager instance inside the Behat child, which then needs the same URL at run time
+     * (getApiUrl(), waitUntilReady()). Deriving it from instance state would tie it to the wrong port, and
+     * two hand-built strings would drift apart. The literal 127.0.0.1 (not "localhost") avoids the IPv6
+     * lookup delay on Windows.
      *
      * @param int $port Remote debugging port
      * @return string e.g. http://127.0.0.1:9222
@@ -419,7 +437,122 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     }
 
     /**
-     * Supplies the interactive port band so RunTest searches the window the manager config defines.
+     * Reserves a free port of the interactive band and the session's profile dir, for one RunTest run.
+     *
+     * WHY THE PORT IS RESERVED ACROSS PROCESSES, NOT JUST PROBED: independent concurrent interactive runs each
+     * pick a port seconds before Chrome binds it, so a bare probe hands the same port to all of them (and,
+     * because the port also names the profile dir, collapses their Chrome profiles into one). The
+     * cross-process lock keeps the port this run's from here until release(), so the next tester can only
+     * claim it afterwards.
+     *
+     * WHY A PORT-BASED PROFILE DIR AND CONFIG KEY: the port is unique among concurrently running BDT
+     * instances by construction (it is locked, and the probe skipped bound ports), so
+     * behat_interactive_<port>.yml and chrome_profiles\interactive<port> can never be shared by two live
+     * runs - and both are bounded by the band width, so nothing accumulates across runs; a later run on the
+     * same port reuses/overwrites them.
+     *
+     * WHY THE LOCK IS GIVEN BACK WHEN THE PROFILE DIR FAILS: the caller gets no lease from a failed
+     * reservation and so could never release the port; it would stay locked until the process ends.
+     *
+     * WHY RELEASE REAPS BEFORE IT UNLOCKS: the Behat child launches Chrome detached, so a timed-out or crashed
+     * run can leave the browser alive holding the profile - hence an explicit reap, not a bare rmdir. Doing it
+     * before the port is unlocked means the freed port cannot be reclaimed by another interactive run whose
+     * fresh interactive<port> dir this reap would then delete. reapProfileDirQuietly() never throws.
+     *
+     * {@inheritDoc}
+     * @see BrowserManagerInterface::reserveSession()
+     */
+    public function reserveSession(string $workingDir, string $behatConfigPath): BrowserLeaseInterface
+    {
+        [$portStart, $portEnd] = $this->resolvePortBand(
+            $behatConfigPath,
+            self::OVERRIDE_KEY_INTERACTIVE,
+            $this->getPortBandInteractive(),
+            BrowserManagerFactory::describeSetting($this->getBrowserName(), 'port_band_interactive')
+        );
+        $reservation = $this->reserveFreePort($portStart, $portEnd);
+        $port = $reservation['port'];
+        try {
+            // ensure() creates the dir or throws; the name comes from the same method the release step uses.
+            BdtPaths::ensure($workingDir, BdtPaths::FOLDER_CHROME_PROFILES, $this->interactiveProfileDirName($port));
+            $fragment = $this->buildLaneConfigFragment($port, $this->interactiveProfileDirRelative($port));
+        } catch (\Throwable $e) {
+            // Not a suppression: rethrown at once, after giving back the port (see docblock).
+            $this->releaseReservation($reservation);
+            throw $e;
+        }
+
+        $profileDirAbsolute = $workingDir . DIRECTORY_SEPARATOR . $this->interactiveProfileDirRelative($port);
+        return new BrowserSessionLease(
+            $fragment,
+            (string) $port,
+            'Allocated port ' . $port . ' (band ' . $portStart . '-' . $portEnd . ')',
+            [
+                'reap profile dir' => fn() => $this->reapProfileDirQuietly(
+                    $profileDirAbsolute,
+                    self::INTERACTIVE_CLEANUP_LOG_LABEL,
+                    self::INTERACTIVE_CLEANUP_SETTLE_MICROSECONDS
+                ),
+                'release port lock' => fn() => $this->releaseReservation($reservation)
+            ],
+            $this->getWorkbench()->getLogger()
+        );
+    }
+
+    /**
+     * Describes one local session: api_url from buildApiUrl(), browser.config with port and profile dir.
+     *
+     * WHY NO base_url: a local browser reaches the application the same way the server does, so the base
+     * config's Mink base_url must stay in force.
+     *
+     * WHY user_data_dir IS RELATIVE: this manager prepends getcwd(); an absolute path would be
+     * double-prepended into a broken "C:\...\C:\..." path and Chrome would fall back to the real default
+     * profile.
+     *
+     * {@inheritDoc}
+     * @see SupportsParallelLanesInterface::buildLaneConfigFragment()
+     */
+    public function buildLaneConfigFragment(int $port, string $userDataDirRelative): BrowserConfigFragment
+    {
+        return new BrowserConfigFragment(
+            self::buildApiUrl($port),
+            null,
+            $this->getBrowserName(),
+            ['port' => $port, 'user_data_dir' => $userDataDirRelative]
+        );
+    }
+
+    /**
+     * Returns the interactive session's Chrome profile dir, relative to the installation root.
+     *
+     * WHY IT EXISTS: the profile dir is CREATED in reserveSession() and DELETED by the reap in the lease's
+     * release. Those two built the path independently once, with a comment demanding they "mirror" each
+     * other - a mirror that only a human could enforce, on a path whose one use is recursive deletion.
+     * Deriving both from one method makes the mirror structural instead of documented.
+     *
+     * WHY RELATIVE: the generated config must carry exactly this value as user_data_dir, which this manager
+     * resolves against getcwd(); the cleanup simply prepends its own working dir. Returning the relative form
+     * serves both without a second method.
+     */
+    private function interactiveProfileDirRelative(int $port): string
+    {
+        return BdtPaths::relative(BdtPaths::FOLDER_CHROME_PROFILES, $this->interactiveProfileDirName($port));
+    }
+
+    /**
+     * Returns the name of the interactive session's profile dir: "interactive<port>".
+     *
+     * WHY SEPARATE FROM interactiveProfileDirRelative(): reserveSession() creates the dir through
+     * BdtPaths::ensure(), which takes the segments rather than a finished path. It used to spell the name a
+     * second time for that call - exactly the create/delete pair that must never drift.
+     */
+    private function interactiveProfileDirName(int $port): string
+    {
+        return 'interactive' . $port;
+    }
+
+    /**
+     * Supplies the interactive port band so reserveSession() searches the window the manager config defines.
      *
      * WHY HERE: the band is part of the local manager's configuration (its browser definition), and a
      * remote manager has no ports at all, so coordinators read it from the manager instead of from
@@ -560,13 +693,13 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      */
     private function waitUntilReady(int $port, int $timeoutSeconds = 10): void
     {
-        $this->getLogbook()->addLine("waitUntilReady(): polling http://127.0.0.1:{$port}/json/list (timeout: {$timeoutSeconds}s)...");
+        $this->getLogbook()->addLine('waitUntilReady(): polling ' . self::buildApiUrl($port) . "/json/list (timeout: {$timeoutSeconds}s)...");
         $this->getLogbook()->addIndent(+1);
         $start = time();
         $attempt = 0;
         while (time() - $start < $timeoutSeconds) {
             $attempt++;
-            $pages = (new ChromeDevToolsHttpClient('http://127.0.0.1:' . $port, $this->getLogbook()))->getTabList();
+            $pages = (new ChromeDevToolsHttpClient(self::buildApiUrl($port), $this->getLogbook()))->getTabList();
             if ($pages === []) {
                 $this->getLogbook()->addLine("Attempt #{$attempt}: tab list empty or Chrome not yet reachable — retrying in 200 ms...");
             } else {

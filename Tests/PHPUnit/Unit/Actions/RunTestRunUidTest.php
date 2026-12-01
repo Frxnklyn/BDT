@@ -3,10 +3,14 @@ namespace axenox\BDT\Tests\PHPUnit\Unit\Actions;
 
 use axenox\BDT\BDTApp;
 use axenox\BDT\Actions\RunTest;
+use axenox\BDT\Behat\BrowserManagers\BrowserConfigFragment;
+use axenox\BDT\Behat\BrowserManagers\BrowserLeaseInterface;
 use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
+use axenox\BDT\Behat\Common\BdtConfig;
 use axenox\BDT\Behat\Common\RunConstraintPresenter;
 use axenox\BDT\Behat\Common\RunLifecycle;
 use axenox\BDT\Behat\Common\RunScope;
+use axenox\BDT\Behat\Common\Traits\CrossProcessLockTrait;
 use axenox\BDT\Exceptions\RunConstraintException;
 use exface\Core\CommonLogic\Workbench;
 use exface\Core\Exceptions\RuntimeException;
@@ -55,6 +59,7 @@ class RunTestRunUidTest extends TestCase
 
     protected function tearDown(): void
     {
+        LeaseDoubleChromeManager::$lease = null;
         foreach (new \RecursiveIteratorIterator(
             new \RecursiveDirectoryIterator($this->root, \FilesystemIterator::SKIP_DOTS),
             \RecursiveIteratorIterator::CHILD_FIRST
@@ -105,17 +110,48 @@ class RunTestRunUidTest extends TestCase
         return $sheet;
     }
 
-    private function lifecycle(WorkbenchInterface $workbench): RunLifecycle
+    /**
+     * A lifecycle whose run row is the stand-in sheet.
+     *
+     * @param \Throwable|null $logDirFailure Thrown by ensureLogDir(), to fail the run right after the browser
+     *                                       reservation and before Behat starts
+     * @param callable|null  $onLog         Receives every exception passed to logQuietly()
+     */
+    private function lifecycle(WorkbenchInterface $workbench, ?\Throwable $logDirFailure = null, ?callable $onLog = null): RunLifecycle
     {
-        return new class($workbench, 'BDT test run', $this->runSheet($workbench)) extends RunLifecycle {
-            public function __construct(WorkbenchInterface $workbench, string $title, private DataSheetInterface $stub)
-            {
+        return new class($workbench, 'BDT test run', $this->runSheet($workbench), $logDirFailure, $onLog) extends RunLifecycle {
+            private $onLog;
+
+            public function __construct(
+                WorkbenchInterface $workbench,
+                string $title,
+                private DataSheetInterface $stub,
+                private ?\Throwable $logDirFailure,
+                ?callable $onLog
+            ) {
                 parent::__construct($workbench, $title);
+                $this->onLog = $onLog;
             }
 
             protected function createRunSheet(string $behatCommand): DataSheetInterface
             {
                 return $this->stub;
+            }
+
+            public function ensureLogDir(string $cwd): string
+            {
+                if ($this->logDirFailure !== null) {
+                    throw $this->logDirFailure;
+                }
+                return parent::ensureLogDir($cwd);
+            }
+
+            public function logQuietly(\Throwable $e): void
+            {
+                if ($this->onLog !== null) {
+                    ($this->onLog)($e);
+                }
+                parent::logQuietly($e);
             }
         };
     }
@@ -208,6 +244,99 @@ class RunTestRunUidTest extends TestCase
     }
 
     /**
+     * A failure between the browser reservation and the start of Behat (here: the log directory) leaves the
+     * lease to the safety-net release in the outer finally. When that release throws as well, the test-user
+     * slot must still be given back, the run row must still be closed out, and the ORIGINAL failure must be the
+     * one that propagates and is recorded - the release failure is only logged.
+     *
+     * WHY: a throw inside a finally replaces the exception in flight and skips everything after it. Without the
+     * guard the slot would stay locked, the row would stay open, and the caller would see a cleanup error
+     * instead of the reason the run broke.
+     */
+    public function testFailingSafetyNetReleaseKeepsTheOriginalErrorAndStillClosesTheRun(): void
+    {
+        $featuresDir = $this->root . DIRECTORY_SEPARATOR . 'features' . DIRECTORY_SEPARATOR;
+        unlink($featuresDir . 'broken.feature');
+        file_put_contents($featuresDir . 'ok.feature', "Feature: Ok\n  @present\n  Scenario: S\n    Given x\n");
+        $workbench = $this->workbench();
+        $config = $workbench->getApp(BDTApp::APP_ALIAS)->getConfig();
+        $config->setOption(BdtConfig::TEST_USER_INTERACTIVE_SLOTS, 3);
+        $config->setOption('BROWSER.DEFAULT', 'leased-chrome');
+        $config->setOption('BROWSER.DEFINITIONS', [
+            'leased-chrome' => [
+                'manager' => LeaseDoubleChromeManager::class,
+                'config' => ['endpoint' => 'http://localhost:9405', 'base_url' => 'http://app/']
+            ]
+        ]);
+        $lease = new FailingReleaseLease();
+        LeaseDoubleChromeManager::$lease = $lease;
+
+        // The lowest free slot right now is the one the run takes; it must be free again afterwards.
+        $locker = new class($workbench) {
+            use CrossProcessLockTrait;
+
+            public function __construct(private WorkbenchInterface $workbench)
+            {
+            }
+
+            public function getWorkbench(): WorkbenchInterface
+            {
+                return $this->workbench;
+            }
+
+            public function reserve(string $prefix, int $count): ?array
+            {
+                return $this->reserveFreeSlot($prefix, $count);
+            }
+
+            public function release(array $reservation): void
+            {
+                $this->releaseReservation($reservation);
+            }
+        };
+        $slotPrefix = (new \ReflectionClassConstant(RunTest::class, 'USER_SLOT_LOCK_PREFIX'))->getValue();
+        $probe = $locker->reserve($slotPrefix, 3);
+        $this->assertNotNull($probe, 'No free slot among 1..3 - a real run is holding them');
+        $locker->release($probe);
+
+        $logged = [];
+        $lifecycle = $this->lifecycle(
+            $workbench,
+            new RuntimeException('Simulated log directory failure'),
+            function (\Throwable $e) use (&$logged) {
+                $logged[] = $e;
+            }
+        );
+        $error = null;
+        try {
+            foreach ((new \ReflectionMethod(RunTest::class, 'performDeferred'))->invoke(
+                $this->action($workbench, $lifecycle), $this->root, $this->root . DIRECTORY_SEPARATOR . 'behat.yml', '', '@present', ''
+            ) as $ignored) {
+                // Drained only to advance the generator.
+            }
+        } catch (\Throwable $e) {
+            $error = $e;
+        }
+
+        // The original failure propagates, with the run UID; the release failure does not replace it.
+        $this->assertInstanceOf(RuntimeException::class, $error);
+        $this->assertStringContainsString('Simulated log directory failure', $error->getMessage());
+        $this->assertStringNotContainsString('Simulated lease release failure', $error->getMessage());
+        $this->assertStringContainsString("\nRun UID: " . self::UID, $error->getMessage());
+        $this->assertSame(1, $lease->releases, 'Only the safety-net release is reached');
+        // closeOutRun() ran and recorded the original failure.
+        $this->assertArrayHasKey('finished_on', $this->cells);
+        $this->assertStringContainsString('Simulated log directory failure', $this->cells['error_message']);
+        // The release failure is logged instead.
+        $this->assertSame(['Simulated lease release failure'], array_map(fn(\Throwable $e) => $e->getMessage(), $logged));
+        // The slot is free again.
+        $again = $locker->reserve($slotPrefix, 3);
+        $this->assertNotNull($again);
+        $locker->release($again);
+        $this->assertSame($probe['slot'], $again['slot']);
+    }
+
+    /**
      * Before the row exists there is no UID, so the helpers that stamp it must refuse instead of printing an
      * empty "Run UID:" line that an agent would parse as a real run.
      */
@@ -247,5 +376,57 @@ class RunTestRunUidTest extends TestCase
         $this->assertSame($plain, $wrapped->getPrevious());
         $this->assertStringContainsString('Run UID: ' . self::UID, $wrapped->getMessage());
         $this->assertSame($wrapped, $lifecycle->withRunUid($wrapped));
+    }
+}
+
+/**
+ * Attached-browser manager that hands out a prepared lease instead of locking and attaching, so RunTest can be
+ * driven past the browser reservation without a reachable browser.
+ *
+ * WHY A STATIC SLOT: the factory instantiates the class named in the browser definition itself; the test has
+ * no other way to hand the instance its lease.
+ */
+class LeaseDoubleChromeManager extends RemoteChromeManager
+{
+    public static ?BrowserLeaseInterface $lease = null;
+
+    /**
+     * Returns the prepared lease.
+     */
+    public function reserveSession(string $workingDir, string $behatConfigPath): BrowserLeaseInterface
+    {
+        return self::$lease;
+    }
+}
+
+/**
+ * Lease whose release() always fails, counting the calls.
+ */
+class FailingReleaseLease implements BrowserLeaseInterface
+{
+    public int $releases = 0;
+
+    public function getConfigFragment(): BrowserConfigFragment
+    {
+        return new BrowserConfigFragment('http://localhost:9405', 'http://app/', 'leased-chrome', []);
+    }
+
+    public function getConfigFileKey(): string
+    {
+        return 'phpunit_failing_release';
+    }
+
+    public function describe(): string
+    {
+        return 'Leased test browser';
+    }
+
+    /**
+     * Fails like a release whose cleanup step broke.
+     */
+    public function release(): void
+    {
+        $this->releases++;
+        throw new RuntimeException('Simulated lease release failure');
     }
 }

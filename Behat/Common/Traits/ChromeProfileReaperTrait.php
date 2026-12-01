@@ -9,8 +9,8 @@ use exface\Core\Interfaces\WorkbenchInterface;
 /**
  * Shared reaper for orphaned Chrome process trees and their profile directories.
  *
- * WHY A TRAIT: both RunParallel (scheduled fleet, lane<N> profiles) and RunTest (interactive
- * single run, interactive<port> profile) launch Chrome DETACHED. A worker/child
+ * WHY A TRAIT: both RunParallel (scheduled fleet, lane<N> profiles) and LocalChromeManager (the
+ * interactive session of a RunTest run, interactive<port> profile) launch Chrome DETACHED. A worker/child
  * that is hard-killed on timeout leaves its Chrome tree alive, still holding a locked profile
  * dir. Both actions therefore need the identical end-of-run cleanup: find every Chrome bound to a
  * given profile dir, kill the tree, then remove the dir. Keeping one implementation guarantees the
@@ -21,8 +21,8 @@ use exface\Core\Interfaces\WorkbenchInterface;
  * cleanup methods throw - a leftover browser is a nuisance to log, never a reason to abort an
  * otherwise-finished run - so callers invoke them from finally blocks.
  *
- * Only reapProfileDirQuietly() needs the using class to provide getWorkbench() (for its log lines; both
- * actions and LocalChromeManager have it). Every other method returns its findings and leaves the logging
+ * Only reapProfileDirQuietly() needs the using class to provide getWorkbench() (for its log lines;
+ * RunParallel and LocalChromeManager have it). Every other method returns its findings and leaves the logging
  * to the caller.
  *
  * @method WorkbenchInterface getWorkbench()
@@ -238,8 +238,9 @@ trait ChromeProfileReaperTrait
     /**
      * Kills every Chrome bound to ONE profile dir and removes the dir - logging what happened, never throwing.
      *
-     * WHY ONE METHOD: RunTest (cleanupInteractiveChrome, for its interactive<port> profile) and RunParallel
-     * (reapLaneProfile, for one lane after each feature or kill) carried the same snapshot -> kill -> settle ->
+     * WHY ONE METHOD: the interactive close-out (today LocalChromeManager's session lease release, for the
+     * interactive<port> profile) and RunParallel (reapLaneProfile, for one lane after each feature or kill)
+     * carried the same snapshot -> kill -> settle ->
      * remove sequence, including the same NULL-snapshot rule, in two copies. A fix to one (e.g. the rule that a
      * dir must not be removed when the process list could not be read) would not have reached the other.
      *

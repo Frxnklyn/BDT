@@ -132,8 +132,8 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
     private const CFG_WORKER_IDLE_TIMEOUT = 'PARALLEL.WORKER_IDLE_TIMEOUT_SECONDS';
 
     // Per-project bdt_parallel.yml key for the SCHEDULED band. The override file itself (name,
-    // location, rationale) is owned by PortProbingTrait, shared with the interactive RunTest
-    // action - only the key differs per execution path.
+    // location, rationale) is owned by PortProbingTrait, shared with LocalChromeManager's interactive
+    // session (key port_band_interactive) - only the key differs per execution path.
     private const OVERRIDE_KEY_SCHEDULED = 'port_band';
 
     private ?RunLifecycle $lifecycle = null;
@@ -806,9 +806,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         $laneConfigPath = $workingDir . DIRECTORY_SEPARATOR . 'behat_scheduled_lane' . $lane . '.yml';
 
         $extensions = GeneratedBehatConfig::buildExtensions(
-            $this->coordinatorManager,
-            $port,
-            $userDataDirRelative,
+            $this->coordinatorManager->buildLaneConfigFragment($port, $userDataDirRelative),
             $runUid,
             $laneId
         );
@@ -1689,12 +1687,12 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      * Releases the cross-process port reservations taken in runFleet()'s lane setup.
      *
      * WHY IT NEVER THROWS: it runs in perform()'s finally, so a failure here must never mask the real run
-     * error. releaseReservedPort() is itself tolerant of an already-released or malformed reservation, so
+     * error. releaseReservation() is itself tolerant of an already-released or malformed reservation, so
      * the two call sites (per-lane on a setup failure, then the sweep at close-out) cannot conflict - the
      * second call simply finds nothing left to release.
      *
      * WHY UNSET AND NOT JUST RELEASE: leaving a released reservation in the array would let a later sweep
-     * hand an already-closed handle to releaseReservedPort() and make double-release look like a bug in
+     * hand an already-closed handle to releaseReservation() and make double-release look like a bug in
      * the logs. Removing the entry keeps "present" and "held" the same thing.
      *
      * @param int|null $lane Release only this lane's reservation, or ALL of them when NULL
@@ -1706,7 +1704,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
             if (! isset($this->portReservations[$laneNo])) {
                 continue;
             }
-            $this->releaseReservedPort($this->portReservations[$laneNo]);
+            $this->releaseReservation($this->portReservations[$laneNo]);
             unset($this->portReservations[$laneNo]);
         }
     }
