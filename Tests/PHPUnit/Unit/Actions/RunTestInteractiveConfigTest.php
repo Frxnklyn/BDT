@@ -8,6 +8,7 @@ use axenox\BDT\Behat\BrowserManagers\BrowserManagerFactory;
 use axenox\BDT\Behat\BrowserManagers\BrowserSessionLease;
 use axenox\BDT\Behat\BrowserManagers\LocalChromeManager;
 use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
+use axenox\BDT\Behat\Common\RunConstraintPresenter;
 use axenox\BDT\Behat\Common\RunScope;
 use axenox\BDT\Behat\Common\Traits\ChromeProfileReaperTrait;
 use axenox\BDT\Behat\Common\Traits\PortProbingTrait;
@@ -208,17 +209,27 @@ class RunTestInteractiveConfigTest extends TestCase
     }
 
     /**
-     * A tag expression the rerun console would refuse is refused when the run starts, before any port,
-     * run row or browser - the rerun button would otherwise answer "Command not allowed!" with no reason.
+     * A tag expression the rerun console would refuse is a constraint raised inside resolveRunInputs(): it is
+     * deferred like every other constraint, nothing is streamed and no run row or port exists. On the command
+     * line (PHPUnit's channel) the deferred phase throws it, so the exit code is non-zero; in the web console
+     * the same exception becomes a NOT RUN message (the presenter's web branch, which the action reaches
+     * through presentForCurrentChannel()).
      */
-    public function testATagExpressionTheRerunConsoleWouldRefuseIsRefusedAtStart(): void
+    public function testATagExpressionTheRerunConsoleWouldRefuseIsANotRunConstraint(): void
     {
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('--tags value cannot be re-run from the Test Runs console');
-        $this->validateInputs($this->workbench(), [
+        [$arguments, $error, $chunks] = $this->runBothPhases($this->workbench(), [
             'tags' => '@a;b',
             'behat_config' => $this->behatConfig
         ]);
+
+        $this->assertSame([], $arguments);
+        $this->assertInstanceOf(RunConstraintException::class, $error);
+        $this->assertStringStartsWith('The --tags value cannot be re-run from the Test Runs console', $error->getMessage());
+        $this->assertSame([], $chunks);
+        $this->assertSame(
+            "\n===== NOT RUN: " . $error->getMessage() . " =====\n",
+            RunConstraintPresenter::present($error, null, false)
+        );
     }
 
     /**

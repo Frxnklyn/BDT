@@ -727,6 +727,10 @@ Kept separate from `behat.yml` on purpose: `behat.yml` is *worker* config, the b
 10. **Deadlock victims are retried, everything else is re-thrown.** Being chosen as a deadlock victim
     is a documented, expected outcome with a rolled-back transaction — retrying is the only correct
     response. Constraint violations, connection losses and schema errors must still propagate.
+11. **Every command allow-list comes from `ConsoleCommandPolicy`.** The rerun console, the
+    feature-files console and the `BEHAT_TASKS` queue that starts scheduled RunParallel runs carry
+    copies of its lists in their model files; `ConsoleAllowListTest` fails when a copy drifts. Patterns
+    match the whole command; a list is never widened with a free-text regex.
 
 ---
 

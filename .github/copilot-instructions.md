@@ -98,7 +98,7 @@ Existing shared building blocks — use them instead of reimplementing:
 | "At least one of --tags/--feature/--suite" guard | `RunScope::assertScopeGiven()` |
 | A request that cannot be run as asked (no/empty scope, unusable `--browser`, no parallel lanes) vs. an error | throw `RunConstraintException`; present with `RunConstraintPresenter` |
 | Browser selection (`--browser`, `BROWSER.DEFAULT`, `BROWSER.DEFINITIONS`, legacy keys), browser name lists, setting names in messages | `BrowserManagerFactory` (`create()`, `resolveClass()`, `listBrowserNames()`, `listParallelBrowserNames()`, `describeSetting()`) |
-| Which characters a recorded rerun command may contain, bare vs. quoted | `RerunCommandPolicy` (`isAllowed()`, `isBareValue()`) |
+| Every command allow-list (rerun console, feature-files console, queue `BEHAT_TASKS`): which commands and characters are allowed, bare vs. quoted | `ConsoleCommandPolicy` (`isAllowedByRerunConsole()`, `isAllowedByFeatureConsole()`, `isAllowedByQueue()`, `isBareValue()`; model copies pinned by `ConsoleAllowListTest`) |
 | Behat command line + shell quoting/validation of every interpolated value | `BehatCommandBuilder` |
 | Generated interactive / lane Behat config (extensions + YAML writer) | `GeneratedBehatConfig` (takes a `BrowserConfigFragment`, never a manager) |
 | What a generated config needs from the browser (Mink api_url, optional base_url, `browser` name + config) | `BrowserConfigFragment` (immutable; built by the browser manager) |

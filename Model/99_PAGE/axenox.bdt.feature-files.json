@@ -217,7 +217,7 @@
                                                 "action": {
                                                     "alias": "exface.Core.CallWidgetFunction",
                                                     "widget_id": "test_cli",
-                                                    "function": "run_command(\"vendor/bin/Behat vendor/[#PATHNAME_RELATIVE#] --colors --dry-run\")"
+                                                    "function": "run_command(\"vendor/bin/behat \"vendor/[#PATHNAME_RELATIVE#]\" --colors --dry-run\")"
                                                 }
                                             },
                                             {
@@ -226,7 +226,7 @@
                                                 "action": {
                                                     "alias": "exface.Core.CallWidgetFunction",
                                                     "widget_id": "test_cli",
-                                                    "function": "run_command(\"vendor/bin/action axenox.BDT:RunTest --feature=vendor/[#PATHNAME_RELATIVE#] \")"
+                                                    "function": "run_command(\"vendor/bin/action axenox.BDT:RunTest --feature=\"vendor/[#PATHNAME_RELATIVE#]\" \")"
                                                 }
                                             },
                                             {
@@ -331,10 +331,10 @@
                         "object_alias": "exface.Core.ACTION",
                         "id": "test_cli",
                         "allowed_commands": [
-                            "/action.*/i",
-                            "/behat.*/i",
-                            "/git.*/i",
-                            "/whoami/"
+                            "#^vendor[/\\\\]bin[/\\\\]action axenox\\.BDT:(?:RunTest|RunParallel)(?: --[a-z][a-z0-9_-]*=(?:\"[\\p{L}0-9@_.:\\/\\\\,~=\\-+ &|()]*(?<![\\\\/])\"|[\\p{L}0-9@_.:\\/\\\\,~=\\-+]+))*$#iDu",
+                            "#^vendor[/\\\\]bin[/\\\\]action axenox\\.BDT:Behat init$#iD",
+                            "#^vendor[/\\\\]bin[/\\\\]action axenox\\.BDT:Behat init --addApp=[a-z0-9_]+(?:\\.[a-z0-9_]+)+$#iD",
+                            "#^vendor[/\\\\]bin[/\\\\]behat \"(?![^\"]*[/\\\\]\\.\\.[/\\\\\"])vendor[/\\\\][\\p{L}0-9@_.:\\/\\\\,~=\\-+ &|()]*\\.feature\" --colors --dry-run$#Du"
                         ],
                         "start_commands": [
                             "vendor/bin/action axenox.BDT:Behat init"
@@ -345,7 +345,7 @@
                                 "caption": "Run suite",
                                 "hint": "Run only the given test suite",
                                 "commands": [
-                                    "vendor/bin/action axenox.BDT:RunTest --suite=<Suite>"
+                                    "vendor/bin/action axenox.BDT:RunTest --suite=\"<Suite>\""
                                 ],
                                 "*/": ""
                             },
@@ -354,7 +354,7 @@
                                 "caption": "Run file",
                                 "hint": "Run a feature file",
                                 "commands": [
-                                    "vendor/bin/action axenox.BDT:RunTest \"vendor/<Filepath relative to vendor>\""
+                                    "vendor/bin/action axenox.BDT:RunTest --feature=\"vendor/<Filepath relative to vendor>\""
                                 ],
                                 "*/": ""
                             },
@@ -363,7 +363,7 @@
                                 "caption": "Run tags",
                                 "hint": "Run tests marked with one or more tags",
                                 "commands": [
-                                    "vendor/bin/action axenox.BDT:RunTest --tags=<Tags (,)>"
+                                    "vendor/bin/action axenox.BDT:RunTest --tags=\"<Tags (,)>\""
                                 ],
                                 "*/": ""
                             },

@@ -57,7 +57,7 @@ class BrowserManagerFactory
 {
     /**
      * Allowed browser names. Lower-case letters, digits, "_" and "-" only, so a name is always a bare value
-     * of the recorded rerun command (see RerunCommandPolicy) and a valid file-name fragment.
+     * of the recorded rerun command (see ConsoleCommandPolicy) and a valid file-name fragment.
      */
     public const BROWSER_NAME_PATTERN = '/^[a-z0-9][a-z0-9_-]*$/D';
 

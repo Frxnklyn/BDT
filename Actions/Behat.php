@@ -26,8 +26,9 @@ use Symfony\Component\Yaml\Yaml;
  * 
  * - `vendor\bin\action axenox.BDT:Behat` - run all tests
  * - `vendor\bin\action axenox.BDT:Behat init` - prepare everything to run Behat tests on this installation
- * - `vendor\bin\action axenox.BDT:Behat addApp=my.APP` - include app `my.APP` as a test suite
- * - `vendor\bin\action axenox.BDT:Behat startBrowser=CHROME_DEBUG_API` - start a browser defined in BROWSERS section of axenox.BDT.config.json
+ * - `vendor\bin\action axenox.BDT:Behat init --addApp=my.APP` - prepare the installation and include app `my.APP` as a test suite
+ *   (the only addApp form the feature-files console accepts, see ConsoleCommandPolicy::BEHAT_ADD_APP_PATTERN)
+ * - `vendor\bin\action axenox.BDT:Behat startBrowser --browser=CHROME_DEBUG_API` - start a browser defined in BROWSERS section of axenox.BDT.config.json
  *        
  * @author Andrej Kabachnik
  *        

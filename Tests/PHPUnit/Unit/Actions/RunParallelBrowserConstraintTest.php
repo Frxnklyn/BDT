@@ -5,6 +5,7 @@ use axenox\BDT\BDTApp;
 use axenox\BDT\Actions\RunParallel;
 use axenox\BDT\Behat\BrowserManagers\LocalChromeManager;
 use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
+use axenox\BDT\Behat\Common\RunConstraintPresenter;
 use axenox\BDT\Behat\Common\RunLifecycle;
 use axenox\BDT\Exceptions\RunConstraintException;
 use exface\Core\CommonLogic\Workbench;
@@ -170,6 +171,28 @@ class RunParallelBrowserConstraintTest extends TestCase
             $error->getMessage()
         );
         $this->assertNoRunRow($action);
+    }
+
+    /**
+     * A command the rerun console would refuse is refused next to createCoordinatorManager(): as a constraint
+     * (NOT RUN in the web console, an exception on the command line) and before the run row exists.
+     *
+     * `;` passes BehatCommandBuilder::assertSelectorsSafe(), so the refusal really comes from assertRerunnable().
+     */
+    public function testAValueTheRerunConsoleWouldRefuseIsANotRunConstraintBeforeTheRunRow(): void
+    {
+        [$action, $error] = $this->perform(
+            $this->workbench('local-chrome', ['local-chrome' => self::local()]),
+            ['tags' => '@a;b']
+        );
+
+        $this->assertInstanceOf(RunConstraintException::class, $error);
+        $this->assertStringStartsWith('The --tags value cannot be re-run from the Test Runs console', $error->getMessage());
+        $this->assertNoRunRow($action);
+        $this->assertSame(
+            "\n===== NOT RUN: " . $error->getMessage() . " =====\n",
+            RunConstraintPresenter::present($error, null, false)
+        );
     }
 
     /**

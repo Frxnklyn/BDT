@@ -362,7 +362,8 @@ final class RunScope
      *
      * WHY THE FEATURE VALUE IS NORMALISED AND SHORTENED TOO: the operator's own path may be absolute and
      * backslashed. The vendor-relative, forward-slashed form is the one this system prints everywhere else, so
-     * the recorded command reads the same as the run log and the DB.
+     * the recorded command reads the same as the run log and the DB. A trailing separator of a folder path is
+     * dropped (recordedFeaturePath()), because the console refuses a quoted value ending in one.
      *
      * WHY THE VALUES CAN CONTAIN QUOTES: the Test Runs console receives this string unchanged (core's Console
      * widget used to JSON-encode prefill values before the facade encoded them again; that was fixed there),
@@ -381,7 +382,7 @@ final class RunScope
             $cmd .= $this->cliOption(RunOptions::TAGS, $tags);
         }
         if ($feature !== null && $feature !== '') {
-            $cmd .= $this->cliOption(RunOptions::FEATURE, $this->featureRelativePath($feature));
+            $cmd .= $this->cliOption(RunOptions::FEATURE, $this->recordedFeaturePath($feature));
         }
         if ($suite !== null && $suite !== '') {
             $cmd .= $this->cliOption(RunOptions::SUITE, $suite);
@@ -398,7 +399,7 @@ final class RunScope
      * Refuses, at the start of a run, any option value that the Test Runs console would refuse to re-run.
      *
      * WHY IT EXISTS: the rerun button replays the recorded behat_command through the console's allow-list
-     * (RerunCommandPolicy). A value that RunTest / RunParallel accept and record - a tag containing a
+     * (ConsoleCommandPolicy). A value that RunTest / RunParallel accept and record - a tag containing a
      * character the policy does not allow - but the policy refuses, produced a run that could never be
      * repeated from the page, and the only symptom was a bare "Command not allowed!" long after the run had
      * ended. Failing here, before any port, run row or browser exists, moves that failure to the moment the
@@ -411,16 +412,21 @@ final class RunScope
      *
      * Each option is judged on its own afterwards only to NAME the culprit in the message.
      *
+     * WHY A RunConstraintException: nothing is broken - the request cannot be run as asked, and the operator
+     * fixes it by changing the value. As a constraint it reaches the web console as a one-line NOT RUN
+     * message (RunConstraintPresenter) instead of a stack trace, while the command line still fails with a
+     * non-zero exit code, so a scheduler never reports such a run as successful.
+     *
      * @param string               $actionAlias  Action to re-run, e.g. "axenox.BDT:RunTest"
      * @param string|null          $tags         --tags value
      * @param string|null          $feature      --feature value, as it will be recorded (describeInvocation() shortens it)
      * @param string|null          $suite        --suite value
      * @param array<string,string> $extraOptions Further options that will be recorded (name => value)
-     * @throws RuntimeException if the recorded command would be refused by the rerun console
+     * @throws RunConstraintException if the recorded command would be refused by the rerun console
      */
     public function assertRerunnable(string $actionAlias, ?string $tags, ?string $feature, ?string $suite, array $extraOptions = []): void
     {
-        if (RerunCommandPolicy::isAllowed($this->describeInvocation($actionAlias, $tags, $feature, $suite, $extraOptions))) {
+        if (ConsoleCommandPolicy::isAllowedByRerunConsole($this->describeInvocation($actionAlias, $tags, $feature, $suite, $extraOptions))) {
             return;
         }
 
@@ -439,18 +445,38 @@ final class RunScope
                 $name === RunOptions::SUITE ? $optionValue : null,
                 in_array($name, $selectors, true) ? [] : [$name => $optionValue]
             );
-            if (! RerunCommandPolicy::isAllowed($single)) {
+            if (! ConsoleCommandPolicy::isAllowedByRerunConsole($single)) {
                 $culprit = '--' . $name . ' value';
                 $value = $optionValue;
                 break;
             }
         }
 
-        throw new RuntimeException(
+        throw new RunConstraintException(
             'The ' . $culprit . ' cannot be re-run from the Test Runs console: ' . var_export($value, true)
-            . ' contains a character the console refuses (allowed: ' . RerunCommandPolicy::describeAllowedCharacters()
+            . ' contains a character the console refuses (allowed: ' . ConsoleCommandPolicy::describeAllowedCharacters()
             . '). Refusing to start a run that could not be repeated.'
         );
+    }
+
+    /**
+     * Returns the --feature value as describeInvocation() records it: vendor-relative, forward-slashed and
+     * without a trailing separator.
+     *
+     * WHY THE TRAILING SEPARATOR IS STRIPPED: a folder run is often typed as "vendor/my/app/Features/". If that
+     * value needs quotes (a space, parentheses ...), the recorded `--feature="...Features/"` ends in a slash
+     * right before the closing quote, which ConsoleCommandPolicy refuses on purpose (QUOTE_CLOSE: on the queue
+     * such a slash may be a backslash that escapes the quote in a POSIX shell). The separator carries no
+     * meaning - the resolver finds the same folder without it - so dropping it keeps the run rerunnable.
+     * A value that is nothing BUT separators stays as it is and is judged by assertRerunnable().
+     *
+     * @param string $feature --feature value (absolute or vendor-relative, file or folder)
+     */
+    private function recordedFeaturePath(string $feature): string
+    {
+        $relative = $this->featureRelativePath($feature);
+        $trimmed = rtrim($relative, '/\\');
+        return $trimmed === '' ? $relative : $trimmed;
     }
 
     /**
@@ -460,7 +486,7 @@ final class RunScope
      * Why quoting must be conditional: a plain value (a suite name, a simple tag) stays bare, so the
      * recorded command reads like one a person would type.
      *
-     * WHY THE CONDITION COMES FROM RerunCommandPolicy: the recorded command is replayed through the console's
+     * WHY THE CONDITION COMES FROM ConsoleCommandPolicy: the recorded command is replayed through the console's
      * allow-list, which accepts a bare value only if every character is one of its BARE_VALUE_CHARS. This
      * method used to decide with a regex of its own (whitespace and the cmd metacharacters `& | < > ^ ( )`),
      * a second character list that could drift from the policy - a character the policy later dropped from
@@ -469,7 +495,7 @@ final class RunScope
      */
     private function cliOption(string $name, string $value): string
     {
-        return RerunCommandPolicy::isBareValue($value)
+        return ConsoleCommandPolicy::isBareValue($value)
             ? ' --' . $name . '=' . $value
             : ' --' . $name . '="' . $value . '"';
     }

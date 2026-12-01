@@ -76,12 +76,8 @@
                     ]
                 },
                 "error_log_level": "critical",
-                "environment_vars": {
-                    "CHROME_API_URL": "http://localhost:9223"
-                },
                 "allowed_commands": [
-                    "#^vendor/bin/action(?:\\:RunTest)?(?:\\s|$)#i",
-                    "#^vendor/bin/action(?:\\:RunParallel)?(?:\\s|$)#i"
+                    "#^vendor[/\\\\]bin[/\\\\]action axenox\\.BDT:(?:RunTest|RunParallel)(?: --[a-z][a-z0-9_-]*=(?:\"[\\p{L}0-9@_.:\\/\\\\,~=\\-+ &|()]*(?<![\\\\/])\"|[\\p{L}0-9@_.:\\/\\\\,~=\\-+]+))*$#iDu"
                 ]
             },
             "NAME": "Behat tasks"
