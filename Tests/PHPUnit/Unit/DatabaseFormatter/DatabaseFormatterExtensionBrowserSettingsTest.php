@@ -39,22 +39,33 @@ class DatabaseFormatterExtensionBrowserSettingsTest extends TestCase
     }
 
     /**
-     * The name is handed on unchanged and does not make the browser node count as "present" for the legacy
-     * chrome-node mapping.
+     * Without a legacy node the name is handed on unchanged, with no class, no config and no message.
      */
-    public function testBrowserNameIsPassedThroughWithoutChangingTheChromeNodeMapping(): void
+    public function testBrowserNameIsPassedThrough(): void
     {
-        [, , , $name] = DatabaseFormatterExtension::resolveBrowserSettings(['browser' => ['name' => 'azure-chrome', 'config' => []]]);
-        [$manager, $config, $messages, $mappedName] = DatabaseFormatterExtension::resolveBrowserSettings([
-            'browser' => ['manager' => null, 'name' => 'local-chrome', 'config' => []],
-            'chrome' => ['port' => '9301']
+        $this->assertSame(
+            [null, [], [], 'azure-chrome'],
+            DatabaseFormatterExtension::resolveBrowserSettings(['browser' => ['name' => 'azure-chrome', 'config' => []]])
+        );
+    }
+
+    /**
+     * A generated config writes only browser.name for a remote browser. A legacy chrome.endpoint in the base
+     * behat.yml must not turn that into an explicit class next to the name, which the factory refuses: the
+     * name wins, the chrome node is ignored and one warning says so.
+     */
+    public function testBrowserNameWinsOverALegacyChromeEndpointAndAWarningSaysSo(): void
+    {
+        [$manager, $config, $messages, $name] = DatabaseFormatterExtension::resolveBrowserSettings([
+            'browser' => ['manager' => null, 'name' => 'azure-chrome', 'config' => []],
+            'chrome' => ['endpoint' => 'http://a:9222', 'base_url' => 'http://app/']
         ]);
 
-        $this->assertSame('azure-chrome', $name);
         $this->assertNull($manager);
-        $this->assertSame(['port' => '9301'], $config);
-        $this->assertStringContainsString('DEPRECATED', $messages[0]);
-        $this->assertSame('local-chrome', $mappedName);
+        $this->assertSame([], $config);
+        $this->assertSame('azure-chrome', $name);
+        $this->assertCount(1, $messages);
+        $this->assertStringContainsString('ignored', $messages[0]);
     }
 
     public function testBrowserNodeIsPassedThroughUnchanged(): void

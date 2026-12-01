@@ -222,10 +222,10 @@ class DatabaseFormatter implements Formatter, TestRunObserverInterface
                     . 'merges into the base behat.yml so lane_id reaches the formatter.'
                 );
             }
-            // browser.name / browser.manager / browser.config carry the browser the coordinator resolved, a
-            // forced class and only per-run values; the factory merges them over that BROWSER.DEFINITIONS entry
-            // (or BROWSER.DEFAULT when no name was given) and lets an unknown key fail loudly. A forced class
-            // (--chrome_endpoint) is an ad-hoc browser built from browser.config alone, without any entry.
+            // browser.name / browser.config carry the browser the coordinator resolved and only per-run values;
+            // the factory merges them over that BROWSER.DEFINITIONS entry (or BROWSER.DEFAULT when no name was
+            // given) and lets an unknown key fail loudly. A class (from the legacy `chrome` node, see
+            // DatabaseFormatterExtension::resolveBrowserSettings()) is an ad-hoc browser built from the config alone.
             BrowserManagerFactory::initInstance($workbench, new UxonObject($browserConfig), $browserManager, $browserName);
             // Announce the resolved run configuration up front so this process's log opens with a
             // clear expectation: which mode it runs in (attach-mode worker vs. single process),

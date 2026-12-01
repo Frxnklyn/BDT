@@ -106,11 +106,11 @@ usually refers to the container, not the application server, so the test server'
 necessarily usable. The manager normalizes the addresses and adds a trailing slash to `base_url`.
 Credentials, query strings and fragments are not accepted in these URLs.
 
-`--chrome_endpoint` / `--base_url` still select an ad-hoc remote browser for one RunTest run without a
-definition. `--base_url` is required with `--chrome_endpoint`, and neither is taken from the configuration
-(not from `BROWSER.DEFINITIONS`, not from the legacy `REMOTE.*` keys). Such a run reads no entry of
-`BROWSER.DEFINITIONS` (not even `BROWSER.DEFAULT`), so a broken entry cannot block it. They cannot be
-combined with `--browser`.
+There is no command-line way to describe a browser: a remote browser is always a definition, selected
+with `--browser` or made the default with `BROWSER.DEFAULT`. On a server, ship the definition through the
+deployer's `default_app_config` for `axenox.BDT` so it ends up in the installation's
+`config\axenox.BDT.config.json`. A different Chrome executable for a local browser likewise goes into
+the `executable` setting of its definition (or a second local definition).
 
 For deployment examples, see
 [Run Chrome in a local Podman container](Running_Chrome_in_a_local_Podman_container.md) and
@@ -123,7 +123,7 @@ The old keys are `BROWSER.MANAGER`, `BROWSER.MANAGER_CONFIG`, `PARALLEL.CHROME_P
 `REMOTE.CHROME_ENDPOINT` and `REMOTE.BASE_URL`. They remain readable for migration but should not be
 used for a new installation. They know only one browser, so `--browser` is refused while they are in use.
 
-The following table assumes no user-level overrides and no CLI overrides:
+The following table assumes no user-level overrides:
 
 | What the installation config contains | Which settings BDT uses | `DEPRECATED: BDT browser` warning? |
 |---|---|---|

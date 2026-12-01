@@ -83,21 +83,16 @@ vendor\bin\action axenox.BDT:RunTest --suite=my.APP
 | `--feature` | Feature file or directory. May be combined with `--suite`; the feature must then lie inside that suite. |
 | `--suite` | Behat suite name. Selectors can be combined; at least one of `--tags`, `--feature`, `--suite` is required. |
 | `--behat_config` | Base config imported by the generated config; must be in the installation root. Defaults to `PARALLEL.BEHAT_CONFIG`, then installation-root `behat.yml`. |
-| `--browser` | Name of a browser from `BROWSER.DEFINITIONS`. Default: `BROWSER.DEFAULT`. Cannot be combined with `--chrome_endpoint`. |
-| `--chrome_path` | Override the local executable for this run; use the real `chrome.exe`, not the portable launcher. Ignored for an attached browser. |
-| `--chrome_endpoint` | Remote CDP HTTP endpoint; selects an ad-hoc remote browser for this run. Requires `--base_url`; neither is taken from the configuration. |
-| `--base_url` | Application URL. Required with `--chrome_endpoint`. For a remote manager, the URL reachable from that browser; for a local manager, a Mink `base_url` override only. |
+| `--browser` | Name of a browser from `BROWSER.DEFINITIONS`. Default: `BROWSER.DEFAULT`. |
 
-To run against a configured remote browser, select it by name:
+Every browser - local or remote - is a named entry in `BROWSER.DEFINITIONS`; there are no command-line
+options that describe a browser. A different Chrome executable goes into the `executable` setting of a
+local definition; a remote browser is a definition with `endpoint` and `base_url` (see
+[Setting up Chrome for testing](Setup/Setting_up_Chrome_for_testing.md)). To run against a configured
+remote browser, select it by name:
 
 ```console
 vendor\bin\action axenox.BDT:RunTest --tags=@Status::Ready --browser=azure-chrome
-```
-
-A one-off remote run without a definition needs both `--chrome_endpoint` and `--base_url`:
-
-```console
-vendor\bin\action axenox.BDT:RunTest --tags=@Status::Ready --chrome_endpoint=http://chrome-host:9222 --base_url=http://application-host/
 ```
 
 ### RunParallel: scheduled parallel runs
@@ -120,7 +115,6 @@ It does not initialize Behat (run `Behat init` first, see above), queues matchin
 | `--suite` | Restrict to a named suite. May be combined with `--feature`. At least one of `--tags`, `--feature`, `--suite` is required. |
 | `--behat_config` | Base config in the installation root; defaults to `PARALLEL.BEHAT_CONFIG`, then `behat.yml`, which `Behat init` creates. |
 | `--browser` | Name of a browser from `BROWSER.DEFINITIONS`. Default: `BROWSER.DEFAULT`. |
-| `--chrome_path` | Override the local executable for this run; otherwise use `executable` of the selected browser's config. |
 
 Worker count is configured with `PARALLEL.MAX_WORKERS`, not a CLI option. The number of concurrent
 RunTest runs is capped by `TEST_USER.INTERACTIVE_SLOTS` (default 10): each run reserves one slot,
@@ -130,8 +124,7 @@ and headless mode belong in the `config` of the browser's entry in `BROWSER.DEFI
 ### Runs that are not started
 
 Some requests cannot be run as asked: no `--tags`, `--feature` or `--suite`; a scope that matches no
-scenario; an unknown `--browser`; `--browser` together with `--chrome_endpoint`; `--chrome_endpoint`
-without `--base_url`; or RunParallel with a
+scenario; an unknown `--browser`; or RunParallel with a
 browser that does not support parallel runs. In the web console the action then shows a plain
 `===== NOT RUN: <reason> =====` message (with the `Run UID:` line if a run record was already created).
 On the command line it ends with an error and a non-zero exit code, so a scheduler never reports such a

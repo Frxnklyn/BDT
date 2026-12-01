@@ -24,8 +24,9 @@ use exface\Core\Interfaces\WorkbenchInterface;
  * (METAMODEL.CONNECTOR / METAMODEL.CONNECTOR_CONFIG); the name never implies the class. BROWSER.DEFAULT
  * names the entry used when a run does not select one with --browser. Only the selected entry is read,
  * validated and instantiated - an unselected, half-written entry cannot break a run that does not use it.
- * An explicit manager class (RunTest's --chrome_endpoint) selects no entry at all: it is an ad-hoc browser
- * built from the runtime overrides alone, with no name.
+ * An explicit manager class (produced only by the DatabaseFormatterExtension's mapping of the legacy `chrome`
+ * node of a hand-written behat.yml) selects no entry at all: it is an ad-hoc browser built from the runtime
+ * overrides alone, with no name.
  * Settings the class does not understand fail loudly with the UxonMapError thrown by the UXON import -
  * the factory never catches it.
  *
@@ -91,13 +92,13 @@ class BrowserManagerFactory
      * WHY OVERRIDES WIN: the app config supplies installation-wide defaults, while the per-run values
      * (port, profile directory, endpoint) are only known at run time and must replace them.
      *
-     * WHY AN EXPLICIT CLASS GETS NO DEFINITION (definitions path): a forced class (RunTest forces
-     * RemoteChromeManager via --chrome_endpoint) is an ad-hoc browser defined only by the runtime overrides.
+     * WHY AN EXPLICIT CLASS GETS NO DEFINITION (definitions path): a forced class (the legacy `chrome` node
+     * with an endpoint forces RemoteChromeManager) is an ad-hoc browser defined only by the runtime overrides.
      * No definition is read, validated or applied - not even when its manager happens to be the same class -
      * so a broken BROWSER.DEFAULT cannot block such a run, and the manager gets no name because no definition
      * is what ran. On the legacy path an explicit class keeps the former rules.
      *
-     * @param string|null $managerClass Forces a class (RunTest's --chrome_endpoint); NULL lets the configuration decide
+     * @param string|null $managerClass Forces a class (legacy `chrome` node mapping); NULL lets the configuration decide
      * @param string|null $browserName  Entry of BROWSER.DEFINITIONS (--browser); NULL means BROWSER.DEFAULT
      * @throws ConfigException if the configuration is broken or the selected class is not a concrete AbstractBrowserManager subclass
      * @throws RunConstraintException if $browserName is unknown, invalid or not available on the legacy path
@@ -130,11 +131,9 @@ class BrowserManagerFactory
     /**
      * Tells which manager class create() would instantiate, without building or validating the manager.
      *
-     * WHY PUBLIC: RunTest must decide which CLI values belong to the manager BEFORE it can create it
-     * (--base_url is a setting of an attached browser, but only the Mink base_url for a local one), and
-     * building the manager first would fail validation or reject the value as an unknown setting. This
-     * is a thin wrapper over the single private selection rule, so there is still only one place that
-     * decides. It also lets RunTest refuse an unknown --browser at handle() time.
+     * WHY PUBLIC: it lets RunTest refuse an unknown or unusable --browser at handle() time, before anything
+     * is streamed, without building or validating a manager it does not need yet. This is a thin wrapper
+     * over the single private selection rule, so there is still only one place that decides.
      *
      * @param string|null $browserName Entry of BROWSER.DEFINITIONS (--browser); NULL means BROWSER.DEFAULT
      * @throws ConfigException if the configuration is broken or the selected class is not a concrete AbstractBrowserManager subclass
@@ -272,15 +271,14 @@ class BrowserManagerFactory
     /**
      * Selects an ad-hoc browser on the definitions path: the explicit class, configured only by the runtime overrides.
      *
-     * WHY NO DEFINITION IS READ: an explicit class (RunTest's --chrome_endpoint) describes a browser that is not
-     * any entry of BROWSER.DEFINITIONS. Reading BROWSER.DEFAULT just to compare classes used to validate an
-     * entry the run never uses, so a broken default blocked a --chrome_endpoint run - contradicting "only the
+     * WHY NO DEFINITION IS READ: an explicit class (the legacy `chrome` node mapping) describes a browser that
+     * is not any entry of BROWSER.DEFINITIONS. Reading BROWSER.DEFAULT just to compare classes used to validate
+     * an entry the run never uses, so a broken default blocked such a run - contradicting "only the
      * selected definition is validated". No definition means no base config and no browser name.
      *
      * WHY A NAME IS A PROGRAMMING ERROR HERE: a name selects a definition while an explicit class bypasses all
-     * definitions, so the request contradicts itself. The actions never send both (RunTest refuses --browser
-     * with --chrome_endpoint before calling the factory), so reaching this is a bug in the caller, not a
-     * request the operator could correct.
+     * definitions, so the request contradicts itself. The run actions never pass a class, so reaching this
+     * is a bug in the caller, not a request the operator could correct.
      *
      * @return array{class: string, name: null, config: UxonObject, legacy: null}
      * @throws RuntimeException if a browser name is given together with the explicit class

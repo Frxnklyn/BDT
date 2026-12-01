@@ -3,6 +3,7 @@ namespace axenox\BDT\Tests\PHPUnit\Unit\Actions;
 
 use axenox\BDT\BDTApp;
 use axenox\BDT\Actions\RunTest;
+use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
 use axenox\BDT\Behat\Common\RunConstraintPresenter;
 use axenox\BDT\Behat\Common\RunLifecycle;
 use axenox\BDT\Behat\Common\RunScope;
@@ -24,14 +25,12 @@ use PHPUnit\Framework\TestCase;
  *
  * The workbench is a real, unstarted one. The run row is the only part that needs a database, so it is a
  * stand-in sheet handed in through the lifecycle seam (see RunLifecycle::createRunSheet()). The browser is
- * an attached one, selected through the CLI endpoint, so the outcome does not depend on the machine's own
- * BROWSER.DEFAULT / BROWSER.DEFINITIONS configuration.
+ * an attached default definition set in memory on the workbench, so the outcome does not depend on the
+ * machine's own BROWSER.DEFAULT / BROWSER.DEFINITIONS configuration.
  */
 class RunTestRunUidTest extends TestCase
 {
     private const UID = '0xtestrun';
-    private const ENDPOINT = 'http://localhost:9405';
-    private const BASE_URL = 'http://app/';
 
     private string $root;
 
@@ -65,12 +64,26 @@ class RunTestRunUidTest extends TestCase
         @rmdir($this->root);
     }
 
+    /**
+     * A real, unstarted workbench whose default browser is an attached one, in memory only.
+     *
+     * WHY ATTACHED: it needs no executable or port band, and nothing contacts it before the parse error.
+     */
     private function workbench(): WorkbenchInterface
     {
-        return new Workbench([
+        $workbench = new Workbench([
             'SERVER.INSTALLATION_NAME' => 'bdt-run-uid-unit-test',
             'DEBUG.LIVE_CLASS_AUTOLOADER' => false
         ]);
+        $config = $workbench->getApp(BDTApp::APP_ALIAS)->getConfig();
+        $config->setOption('BROWSER.DEFAULT', 'azure-chrome');
+        $config->setOption('BROWSER.DEFINITIONS', [
+            'azure-chrome' => [
+                'manager' => RemoteChromeManager::class,
+                'config' => ['endpoint' => 'http://localhost:9405', 'base_url' => 'http://app/']
+            ]
+        ]);
+        return $workbench;
     }
 
     /**
@@ -141,7 +154,7 @@ class RunTestRunUidTest extends TestCase
         $chunks = [];
         $error = null;
         try {
-            foreach ($method->invoke($action, $this->root, $this->root . DIRECTORY_SEPARATOR . 'behat.yml', '', '', $tags, '', self::ENDPOINT, self::BASE_URL) as $chunk) {
+            foreach ($method->invoke($action, $this->root, $this->root . DIRECTORY_SEPARATOR . 'behat.yml', '', $tags, '') as $chunk) {
                 $chunks[] = $chunk;
             }
         } catch (\Throwable $e) {

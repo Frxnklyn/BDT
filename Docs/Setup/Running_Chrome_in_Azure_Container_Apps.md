@@ -46,14 +46,14 @@ Application server: PHP / Behat / BDT -> private CDP endpoint -> Container App: 
 7. **Deploy BDT and configure CLI PHP.** Deploy compatible runtime files as listed below, including
   hostname handling and the Linux launcher. Check the CLI PHP
   `error_reporting` mask: ordinary warnings and notices must not become Behat step exceptions.
-  Keep the server's existing BDT configuration when using explicit remote command options.
+  Add the container as a named browser to the installation's BDT configuration through the
+  deployer's `default_app_config` (see [Endpoint and application URL](#endpoint-and-application-url)).
 8. **Verify from App Service SSH.** Check revision health
   and logs, then test `/json/version` and a WebSocket upgrade from the runner's actual network.
   Cloud Shell connectivity alone does not establish App Service connectivity. See verification
   commands below, including the FQDN Host-header override for manual diagnostics.
-9. **Run a tagged test through the hostname.** Pass `--tags="@<TEST_TAG>"`, `--chrome_endpoint`
-  and the container-reachable `--base_url` as shown below. `--base_url` is required with
-  `--chrome_endpoint`; neither is taken from the configuration. BDT and DMore handle Chrome's HTTP Host
+9. **Run a tagged test through the hostname.** Pass `--tags="@<TEST_TAG>"` as shown below; `azure-chrome`
+  is the default browser, so no `--browser` is needed. BDT and DMore handle Chrome's HTTP Host
   restriction automatically. Inspect results, screenshots and cleanup before
   expanding coverage. Remote parallel execution is not covered.
 
@@ -308,38 +308,16 @@ workaround does not repair the underlying source of a warning.
 
 ### Endpoint and application URL
 
-Use explicit command options to run without changing BDT configuration. Both options are required:
-`--chrome_endpoint` without `--base_url` is refused, and neither value is taken from the configuration.
-
-```text
-vendor/bin/action axenox.BDT:RunTest --tags="@<TEST_TAG>" --chrome_endpoint="http://<CONTAINER_APP_FQDN>:9222" --base_url="https://<APPLICATION_HOST>/<APPLICATION_BASE_PATH>/"
-```
-
-`<CONTAINER_APP_FQDN>` is the full Chrome Container App hostname, without `/json/version` or a
-WebSocket path. `<APPLICATION_HOST>` is the website being tested, not the Chrome container.
-Replace `<APPLICATION_BASE_PATH>` with the required URL path, keeping the trailing slash. For an
-application served at the site root, omit that placeholder and use `https://<APPLICATION_HOST>/`.
-The application URL must be reachable **from inside Chrome**, and must not refer to the runner's
-`localhost`. A tag may select scenarios in more than one feature.
-
-For persistent settings instead, add the container as a named browser to the installation-level BDT
-configuration at `<INSTALLATION_ROOT>/config/axenox.BDT.config.json`. Do not overwrite the server's
-whole configuration with the local file. `BROWSER.DEFINITIONS` replaces the shipped list as a whole, so
-keep the local browser in it as well:
+The container is a named browser: an entry of `BROWSER.DEFINITIONS` with its endpoint and the
+application URL. There are no command-line options for either. The entry belongs in the
+installation-level BDT configuration, `<INSTALLATION_ROOT>/config/axenox.BDT.config.json`. Do not
+overwrite the server's whole configuration with a local file. The Azure App Service (Linux) has no local
+Chrome, so the container is the only browser and the default:
 
 ```json
 {
-  "BROWSER.DEFAULT": "local-chrome",
+  "BROWSER.DEFAULT": "azure-chrome",
   "BROWSER.DEFINITIONS": {
-    "local-chrome": {
-      "manager": "\\axenox\\BDT\\Behat\\BrowserManagers\\LocalChromeManager",
-      "config": {
-        "executable": "data\\axenox\\BDT\\GoogleChromePortable\\App\\Chrome-bin\\chrome.exe",
-        "port_band_interactive": "9201-9250",
-        "headless": true,
-        "port_band_scheduled": "9251-9300"
-      }
-    },
     "azure-chrome": {
       "manager": "\\axenox\\BDT\\Behat\\BrowserManagers\\RemoteChromeManager",
       "config": {
@@ -351,22 +329,53 @@ keep the local browser in it as well:
 }
 ```
 
-Then select it per run:
+`<CONTAINER_APP_FQDN>` is the full Chrome Container App hostname, without `/json/version` or a
+WebSocket path. `<APPLICATION_HOST>` is the website being tested, not the Chrome container.
+Replace `<APPLICATION_BASE_PATH>` with the required URL path, keeping the trailing slash. For an
+application served at the site root, omit that placeholder and use `https://<APPLICATION_HOST>/`.
+The application URL must be reachable **from inside Chrome**, and must not refer to the runner's
+`localhost`.
+
+On a deployed server, do not edit that file by hand: put the same object into the host's deployer
+configuration under `default_app_config`, keyed by the file name, so every deployment writes it:
+
+```json
+{
+  "default_app_config": {
+    "axenox.BDT.config.json": {
+      "BROWSER.DEFAULT": "azure-chrome",
+      "BROWSER.DEFINITIONS": {
+        "azure-chrome": {
+          "manager": "\\axenox\\BDT\\Behat\\BrowserManagers\\RemoteChromeManager",
+          "config": {
+            "endpoint": "http://<CONTAINER_APP_FQDN>:9222",
+            "base_url": "https://<APPLICATION_HOST>/<APPLICATION_BASE_PATH>/"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+`BROWSER.DEFINITIONS` replaces the shipped list as a whole, so on this server only `azure-chrome` exists,
+and the scheduled task that runs the tests needs no `--browser`:
+
+```text
+vendor/bin/action axenox.BDT:RunTest --tags="@<TEST_TAG>"
+```
+
+On an installation that also has a local browser (list its entry next to `azure-chrome` and keep it as
+`BROWSER.DEFAULT`), select the container per run instead - in the BDT UI's **Command line** or in the
+scheduled task:
 
 ```text
 vendor/bin/action axenox.BDT:RunTest --tags="@<TEST_TAG>" --browser=azure-chrome
 ```
 
-Set `BROWSER.DEFAULT` to `azure-chrome` if every run should use the container. In each entry `manager`
+A tag may select scenarios in more than one feature. In each entry `manager`
 selects the browser type and `config` holds the settings of that type; a remote browser accepts only
-`endpoint` and `base_url` (port bands or an executable are rejected as unknown settings). The explicit
-`--chrome_endpoint` and `--base_url` options keep working for one run without any definition - without
-changing the server configuration, so the first command above keeps working unchanged. When
-`--chrome_endpoint` is given, BDT uses an ad-hoc remote browser built only from the command options: it
-does not read `BROWSER.DEFAULT`, any entry of `BROWSER.DEFINITIONS` or the legacy `REMOTE.BASE_URL`, so
-`--base_url` is required with it and a broken entry there cannot block such a run.
-`--chrome_endpoint` cannot be combined with `--browser`.
-If `--chrome_path` is also supplied, it is ignored for the attached browser and the run output says so.
+`endpoint` and `base_url` (port bands or an executable are rejected as unknown settings).
 
 > **Deprecated:** the former keys `REMOTE.CHROME_ENDPOINT`, `REMOTE.BASE_URL`, `BROWSER.MANAGER` and
 > `BROWSER.MANAGER_CONFIG` still work in this release when no installation or user layer sets
@@ -462,9 +471,9 @@ remaining browser pages to verify reporting and run-owned page cleanup.
 | Browser unreachable after an idle period | `minReplicas` is still at its default of 0 and the app scaled to zero. |
 | Chrome starts but no endpoint is reachable | `--command` replaced the image entrypoint. Use `--args`, or start the command with `run.sh`. |
 | `ImagePullFail` with `UNAUTHORIZED` / "authentication required" | Attach the registry-pull identity to the app, grant it the appropriate pull role, and select that same identity for registry authentication. Seeing the image in the portal or Cloud Shell only proves the operator has access, not that the app can pull it. |
-| Browser cannot open the application | Container-side DNS, routing or certificate trust. Verify `base_url` (the `config` of the browser's entry in `BROWSER.DEFINITIONS`, or `--base_url`) is reachable from the container, not just from the application server. |
-| Run uses local Chrome or the wrong endpoint | An explicit `--chrome_endpoint` on the command replaces the configuration file for that run (it needs `--base_url` as well). Changing the deployment does not change BDT settings. |
-| Run stops with `--chrome_endpoint selects an ad-hoc remote browser and needs --base_url as well` | Add `--base_url` with the application URL as seen from the container; it is not taken from the configuration. |
+| Browser cannot open the application | Container-side DNS, routing or certificate trust. Verify `base_url` (the `config` of the browser's entry in `BROWSER.DEFINITIONS`) is reachable from the container, not just from the application server. |
+| Run uses local Chrome or the wrong endpoint | `BROWSER.DEFAULT` is not `azure-chrome` (the deployer's `default_app_config` was not applied, or the installation also has a local default), or the `azure-chrome` entry has the wrong `endpoint`. Fix the entry in `default_app_config` and redeploy, or add `--browser=azure-chrome` where a local default is intended. Changing the Container App does not change BDT settings. |
+| Run stops with `The "--chrome_endpoint" option does not exist.` (or `--base_url`, `--chrome_path`) | The command still uses the removed options. Remove them and configure the endpoint and application URL in the `azure-chrome` definition (add `--browser=azure-chrome` only if it is not the default). |
 | Run fails with `No setter method found for UXON property "..."` | The `config` of the remote browser's entry in `BROWSER.DEFINITIONS` contains a setting the remote browser does not have (for example `executable` or `port_band_interactive`). Remove it. |
 | Run stops with `Unknown browser "..."` | The `--browser` name is not an entry of `BROWSER.DEFINITIONS`. Use one of the names the message lists. |
 

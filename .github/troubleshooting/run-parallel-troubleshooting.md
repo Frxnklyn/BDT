@@ -1,7 +1,7 @@
 # Troubleshooting BDT test runs
 
 Every fix to the `RunParallel` action is recorded here, written for a reader who has never seen the
-code. Newest entries at the top.
+code. New entries are appended at the bottom; use the symptom index below to find one.
 
 Each entry has four parts:
 
@@ -18,7 +18,7 @@ Each entry has four parts:
 |---|---|
 | RunParallel stops with `The selected browser "..." (...) does not support parallel runs.` | [RunParallel says the selected browser does not support parallel runs](#runparallel-says-the-selected-browser-does-not-support-parallel-runs) |
 | A run stops with `Unknown browser "..."` or `Named browsers (--browser) are not available ...` | [Choosing a browser with --browser](#choosing-a-browser-with---browser) |
-| RunTest stops with `--chrome_endpoint selects an ad-hoc remote browser and needs --base_url as well` | [RunTest refuses --chrome_endpoint without --base_url](#runtest-refuses---chrome_endpoint-without---base_url) |
+| RunTest / RunParallel stops with `The "--chrome_endpoint" option does not exist.` (or `--chrome_path`, `--base_url`) | ["The --chrome_endpoint option does not exist" (or --chrome_path, --base_url)](#the---chrome_endpoint-option-does-not-exist-or---chrome_path---base_url) |
 | RunTest killed after 1800 s although `PARALLEL.WORKER_TIMEOUT_SECONDS` is `0` (meant: disabled) | [PARALLEL.WORKER_TIMEOUT_SECONDS = 0 meant two different things](#parallelworker_timeout_seconds--0-meant-two-different-things) |
 | A RunParallel started with `--tags=" "` (blank) ran unfiltered or only by `--feature`/`--suite` | [RunParallel accepted a blank --tags and then dropped it](#runparallel-accepted-a-blank---tags-and-then-dropped-it) |
 | Rerun from the Test Runs console answers "Command not allowed!" | [Rerun console only accepts the two run actions](#rerun-console-only-accepts-the-two-run-actions) |
@@ -171,7 +171,7 @@ with "Provide at least one of --tags, --feature or --suite".
 
 **Symptoms**
 - The rerun console answers "Command not allowed!" for a recorded command - or, before the whitelist fix, ran a command that had nothing to do with a test run (e.g. `whoami & echo action`).
-- Or: a run could be STARTED with a value that the console then refuses on a rerun (a tag containing `+`, an endpoint path with `;`), so the run could never be repeated from the page and the only symptom was the bare "Command not allowed!".
+- Or: a run could be STARTED with a value that the console then refuses on a rerun (a tag containing `+`, an endpoint path with `;` - endpoints were still a command option then), so the run could never be repeated from the page and the only symptom was the bare "Command not allowed!".
 
 **Cause**
 - `WebConsoleFacade::performCommand()` allows a command when ANY `allowed_commands` pattern gives a non-zero `preg_match()` on it. That is a search, not a full match. The rerun dialog (`RunTestDialog`, `Model/axenox.BDT.run/08_OBJECT_ACTION.json`) allowed `/action.*/i` and `/behat.*/i`, so every command that merely contained "action" or "behat" passed. The command comes from the browser and the stored `behat_command` is prefilled into it, so a writable `behat_command` was a way to put a command of choice into a console that executes it. (A command containing `vendor/bin/action` is executed in-process by `ConsoleFacade::getOutputGenerator()` via Symfony's `StringInput`, not through a shell; other commands go through `CliCommandRunner::runCliCommand()`, which does use a shell. The patterns do not rely on that routing.)
@@ -180,7 +180,7 @@ with "Provide at least one of --tags, --feature or --suite".
 - The patterns match the WHOLE command (`^...$`, flag `D` so `$` does not accept a trailing newline) and are WHITELISTS of characters. They are defined once, with a docblock for every part, in `Behat/Common/RerunCommandPolicy.php`; `08_OBJECT_ACTION.json` carries a copy that **must be updated by hand and re-exported whenever the constants change**:
   - `vendor/bin/action axenox.BDT:RunTest|RunParallel` followed only by ` --name=value` options. A bare value may contain only letters of any script (`\p{L}`, e.g. `ä ö ü ß` - the pattern has the `u` flag), digits and `@ _ . : / \ , ~ = - ? +`. A double-quoted value may additionally contain space, `&`, `|`, `(` and `)`; it may never contain `"`, `%`, `!`, `;`, `$`, a backtick or a line break, and may not end in a backslash. `?` and `+` are allowed because an allowed `vendor/bin/action` command is parsed in-process by `StringInput`, where they are plain characters; `$` and the backtick are live inside double quotes on POSIX shells, and the BDT also runs on Linux. This is exactly how `RunScope::cliOption()` records values; a value with `<`, `>` or `^` (not valid in a tag expression) is refused.
   - `vendor/bin/action axenox.BDT:Behat init` as an exact command (the console's start command).
-- **The actions refuse at start what the console would refuse on a rerun.** `RunScope::assertRerunnable()` builds the very command `describeInvocation()` records and asks `RerunCommandPolicy::isAllowed()` about it - there is no second character list. RunTest does it as the last check of `performImmediately()`, RunParallel right after the scope is resolved, so no port, run row or browser exists yet. The message names the option (`--tags value cannot be re-run from the Test Runs console: ...`) and lists the allowed characters (derived from the same constants). Note that `ChromeDevToolsHttpClient::normalizeEndpoint()` already refuses an endpoint or base URL with a query string or fragment, so `?` never comes from there; a `;` or `$` in the URL PATH does get through it and is refused by this check.
+- **The actions refuse at start what the console would refuse on a rerun.** `RunScope::assertRerunnable()` builds the very command `describeInvocation()` records and asks `RerunCommandPolicy::isAllowed()` about it - there is no second character list. RunTest does it as the last check of `performImmediately()`, RunParallel right after the scope is resolved, so no port, run row or browser exists yet. The message names the option (`--tags value cannot be re-run from the Test Runs console: ...`) and lists the allowed characters (derived from the same constants).
 - `behat_command` is no longer editable (`EDITABLEFLAG` 0 on `axenox.BDT.run.behat_command`); only the actions write it.
 - The patterns are pinned by `RerunConsoleAllowListTest`: it tests the PHP constants (`RerunCommandPolicy`), what `RunScope::describeInvocation()` records for every option, the start-time refusal, and that the copy in `Model/axenox.BDT.run/08_OBJECT_ACTION.json` equals `RerunCommandPolicy::patterns()` - so a stale model copy fails a test instead of silently leaving the console on old patterns.
 
@@ -842,10 +842,10 @@ In the web console this is a plain message. On the command line the action ends 
 could surface as a separate launch failure in each lane. The coordinator now checks it once before
 creating the run or starting workers.
 
-**What to do:** Check `executable` in the `config` of the selected entry of `BROWSER.DEFINITIONS`, the
-legacy `BROWSER.MANAGER_CONFIG.executable` or `PARALLEL.CHROME_PATH`, or the
-`--chrome_path` override. Relative paths are resolved from the installation root; use the actual
-`chrome.exe`, not its containing directory.
+**What to do:** Check `executable` in the `config` of the selected entry of `BROWSER.DEFINITIONS`, or the
+legacy `BROWSER.MANAGER_CONFIG.executable` or `PARALLEL.CHROME_PATH`. Relative paths are resolved from the
+installation root; use the actual `chrome.exe`, not its containing directory. There is no command-line
+override any more; for a different executable add a second local definition and select it with `--browser`.
 
 ## Legacy browser settings appear to be ignored after migration
 
@@ -889,10 +889,13 @@ so banner calls to the lane-specific description are checked without changing ru
 - If an installation overrides `BROWSER.DEFINITIONS`, it replaces the whole list from the package: list every browser you use there, including the local one.
 - To migrate old keys, move them into a definition and set `BROWSER.DEFAULT` to its name.
 
-## RunTest refuses --chrome_endpoint without --base_url
+## "The --chrome_endpoint option does not exist" (or --chrome_path, --base_url)
 
-**Symptom:** RunTest stops with `--chrome_endpoint selects an ad-hoc remote browser and needs --base_url as well`.
+**Symptom:** RunTest or RunParallel stops at once with `The "--chrome_endpoint" option does not exist.` (the same for `--chrome_path` or `--base_url`). Rerunning an older run from the Test Runs page can show the same message.
 
-**Cause:** `--chrome_endpoint` describes a one-off remote browser completely from the command line. The browser also needs the application URL as it sees it, and that is no longer taken from the configuration.
+**Cause:** These options were removed. A browser is no longer described on the command line; every browser is a named entry in `BROWSER.DEFINITIONS`. Older runs recorded the old options in their rerun command.
 
-**What to do:** Pass both, for example `--chrome_endpoint=http://127.0.0.1:9222 --base_url=http://<host-ip>/`. To use a remote browser without command-line addresses, add it to `BROWSER.DEFINITIONS` and select it with `--browser`.
+**What to do:**
+- Add the browser to `BROWSER.DEFINITIONS` (manager plus its config, for example `endpoint` and `base_url` for a remote browser) and pass `--browser=<name>`, or make it the default with `BROWSER.DEFAULT`.
+- A different Chrome executable goes into the `executable` setting of a local definition.
+- For an older run, start it again with the same tags and `--browser` instead of using its rerun button.

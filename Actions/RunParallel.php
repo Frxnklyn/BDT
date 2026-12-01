@@ -13,7 +13,6 @@ use axenox\BDT\Behat\Common\LaneNaming;
 use axenox\BDT\Behat\Common\ProcessOutputDrain;
 use axenox\BDT\Behat\Common\RunOptions;
 use axenox\BDT\Behat\Common\XdebugState;
-use exface\Core\CommonLogic\UxonObject;
 use axenox\BDT\Behat\Common\Traits\ChromeProfileReaperTrait;
 use axenox\BDT\Behat\Common\Traits\FeaturePathResolverTrait;
 use axenox\BDT\Behat\Common\Traits\PortProbingTrait;
@@ -339,7 +338,6 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // dropped from the worker command as "empty", so the run went ahead unscoped. ---
         $tags           = RunOptions::read($task, RunOptions::TAGS);
         $behatConfigArg = RunOptions::read($task, RunOptions::BEHAT_CONFIG);
-        $chromePathArg  = RunOptions::read($task, RunOptions::CHROME_PATH);
         $featureArg     = RunOptions::read($task, RunOptions::FEATURE);
         $suiteArg       = RunOptions::read($task, RunOptions::SUITE);
         $browserName    = RunOptions::read($task, RunOptions::BROWSER);
@@ -375,7 +373,6 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // feature that lies outside the selected suite happens here too, so it never leaves a run row. ---
         $this->scope = new RunScope($this->getWorkbench());
         $behatConfig = $this->scope->resolveBehatConfig($behatConfigArg, $cwd);
-        $chromePath  = (string) $chromePathArg;
         $scanRoots   = $this->scope->resolveScanRoots($behatConfig, $featureArg, $suiteArg);
 
         // A command the Test Runs console would refuse to re-run must not start a run (the rerun button would
@@ -389,7 +386,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // it is the one place the browser name is resolved for the run (--browser, else BROWSER.DEFAULT);
         // every lane config hands exactly that name to its Behat child. A browser without parallel lanes is
         // refused there, before the run row exists (see createCoordinatorManager()). ---
-        $coordinator = $this->createCoordinatorManager($chromePathArg, $browserName);
+        $coordinator = $this->createCoordinatorManager($browserName);
         $this->coordinatorManager = $coordinator;
         $this->browserExecutable = $coordinator->getExecutable();
         self::validateCoordinatorExecutable($this->browserExecutable, $cwd);
@@ -511,7 +508,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                 $dispatchDeadline = $this->maxRuntimeSeconds === null
                     ? null
                     : $this->performStart + $this->maxRuntimeSeconds - self::CLOSEOUT_BUDGET_SECONDS;
-                $failures = $this->runFleet($cwd, $behatConfig, $runUid, $chromePath, $portBand, $tags, $suiteArg, $matchedFiles, $workerCount, $banner, $dispatchDeadline);
+                $failures = $this->runFleet($cwd, $behatConfig, $runUid, $portBand, $tags, $suiteArg, $matchedFiles, $workerCount, $banner, $dispatchDeadline);
             }
 
         } catch (\Throwable $e) {
@@ -680,17 +677,17 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      * The message names the alternatives (RunTest, or the configured browsers that do support lanes), and
      * the web console shows it as a NOT RUN message instead of a stack trace.
      *
-     * @param string|null $chromePathArg --chrome_path value, overrides the executable of the selected browser
-     * @param string|null $browserName   --browser value, NULL for BROWSER.DEFAULT
+     * WHY ONLY THE BROWSER NAME: the coordinator is built from the selected definition alone, with no
+     * runtime overrides. Its executable is the one the lanes use, so validateCoordinatorExecutable() checks
+     * exactly what will be launched.
+     *
+     * @param string|null $browserName --browser value, NULL for BROWSER.DEFAULT
      * @return BrowserManagerInterface&SupportsParallelLanesInterface
      * @throws RunConstraintException if the selected browser does not support parallel lanes, or --browser is unusable
      */
-    private function createCoordinatorManager(?string $chromePathArg, ?string $browserName): BrowserManagerInterface&SupportsParallelLanesInterface
+    private function createCoordinatorManager(?string $browserName): BrowserManagerInterface&SupportsParallelLanesInterface
     {
-        $cliOverrides = $chromePathArg === null || $chromePathArg === ''
-            ? []
-            : ['executable' => $chromePathArg];
-        $coordinator = BrowserManagerFactory::create($this->getWorkbench(), new UxonObject($cliOverrides), null, $browserName);
+        $coordinator = BrowserManagerFactory::create($this->getWorkbench(), null, null, $browserName);
         if ($coordinator instanceof SupportsParallelLanesInterface) {
             return $coordinator;
         }
@@ -749,10 +746,6 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                 ->setDescription(RunOptions::BROWSER_DESCRIPTION)
                 ->setDefaultValue(null),
             (new ServiceParameter($this))
-                ->setName(RunOptions::CHROME_PATH)
-                ->setDescription('Path to chrome.exe (NOT GoogleChromePortable.exe). Optional - overrides "executable" of the selected browser\'s config for this run.')
-                ->setDefaultValue(null),
-            (new ServiceParameter($this))
                 ->setName(RunOptions::FEATURE)
                 ->setDescription('Restrict the run to a single feature file or directory. Optional - defaults to all suites in behat.yml. May be combined with --suite; the feature must then lie inside that suite.')
                 ->setDefaultValue(null),
@@ -768,9 +761,8 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      *
      * Why imports the base instead of duplicating it: the lane sits in the same directory as
      * the base config, so "imports: [behat.yml]" resolves relatively and %paths.base% stays
-     * the same as a normal run. The lane only ADDS the per-worker overrides (the browser node: port +
-     * isolated user_data_dir, and the executable only when --chrome_path was given) plus the run_uid
-     * binding for attach-mode.
+     * the same as a normal run. The lane only ADDS the per-worker overrides (the browser node: name, port
+     * and isolated user_data_dir) plus the run_uid binding for attach-mode.
      *
      * WHY THE SHARED BUILDER: interactive and lane configs must use the same browser settings and
      * serializer; hand-written lane YAML previously required every setting to be maintained twice.
@@ -783,7 +775,6 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         int $lane,
         string $runUid,
         int $port,
-        string $chromePath,
         string $importConfigName = BdtPaths::BEHAT_CONFIG_FILE_NAME
     ): string {
         // Per-lane unique identity passed DOWN to the worker. Two workers may run scenarios that
@@ -818,9 +809,6 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
             $this->coordinatorManager,
             $port,
             $userDataDirRelative,
-            $chromePath,
-            '',
-            '',
             $runUid,
             $laneId
         );
@@ -1164,7 +1152,6 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         string $cwd,
         string $behatConfig,
         string $runUid,
-        string $chromePath,
         array $portBand,
         ?string $tags,
         ?string $suite,
@@ -1228,7 +1215,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                 // won and then leaked without a release. See $portReservations for why not a local.
                 $this->portReservations[$lane] = $reservation;
                 $heldPorts[] = $port;
-                $laneConfigs[$lane] = $this->writeLaneConfig($cwd, $lane, $runUid, $port, $chromePath, $importConfigName);
+                $laneConfigs[$lane] = $this->writeLaneConfig($cwd, $lane, $runUid, $port, $importConfigName);
                 $lanePorts[$lane]   = $port;
                 $this->writeRunLog($diagLog, sprintf('DIAG setup: lane %d ready on port %d (reserved)', $lane, $port));
             } catch (\Throwable $e) {
@@ -1924,7 +1911,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         if ($path === null || $path === '' || ! is_file($path)) {
             throw new RuntimeException(
                 'Browser executable is not a file: ' . var_export($executable, true)
-                . '. Configure "executable" in the config of the selected browser in BROWSER.DEFINITIONS or pass --chrome_path.'
+                . '. Configure "executable" in the config of the selected browser in BROWSER.DEFINITIONS.'
             );
         }
     }

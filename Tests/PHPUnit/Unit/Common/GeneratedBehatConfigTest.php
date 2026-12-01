@@ -11,8 +11,9 @@ use axenox\BDT\Behat\DatabaseFormatter\DatabaseFormatterExtension;
 use exface\Core\CommonLogic\UxonObject;
 use exface\Core\CommonLogic\Workbench;
 use exface\Core\Interfaces\WorkbenchInterface;
-use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Config\Definition\Builder\TreeBuilder;
+use Symfony\Component\Config\Definition\Processor;
 use Symfony\Component\Yaml\Yaml;
 
 /**
@@ -57,19 +58,6 @@ class GeneratedBehatConfigTest extends TestCase
     }
 
     /**
-     * Exercises remote URL normalization without contacting an endpoint: an ad-hoc browser forced from the
-     * CLI (--chrome_endpoint), which is not a named definition.
-     */
-    private function remote(): RemoteChromeManager
-    {
-        return BrowserManagerFactory::create(
-            $this->workbench(),
-            new UxonObject(['endpoint' => 'http://localhost:9405/', 'base_url' => 'http://localhost/exface/exface']),
-            RemoteChromeManager::class
-        );
-    }
-
-    /**
      * An attached browser selected by name (--browser azure-chrome).
      */
     private function namedRemote(): RemoteChromeManager
@@ -78,20 +66,19 @@ class GeneratedBehatConfigTest extends TestCase
     }
 
     /**
-     * Prevents local --base_url from becoming an unsupported local-manager setting.
+     * A local browser gets only its per-run values; the Mink base_url and the executable stay with the base
+     * config and the definition.
      */
-    public function testLocalBaseUrlGoesIntoTheMinkBaseUrlOnly(): void
+    public function testLocalBrowserWritesOnlyPortProfileAndName(): void
     {
-        $extensions = GeneratedBehatConfig::buildExtensions($this->local(), 9201, 'profile\\interactive9201', '', '', 'http://app/');
+        $extensions = GeneratedBehatConfig::buildExtensions($this->local(), 9201, 'profile\\interactive9201');
 
         $this->assertSame([
             self::MINK => [
-                'sessions' => ['CHROME_DEBUG_API' => ['chrome' => ['api_url' => 'http://127.0.0.1:9201']]],
-                'base_url' => 'http://app/'
+                'sessions' => ['CHROME_DEBUG_API' => ['chrome' => ['api_url' => 'http://127.0.0.1:9201']]]
             ],
             self::FORMATTER => [
                 'browser' => [
-                    'manager' => null,
                     'name' => 'local-chrome',
                     'config' => ['port' => 9201, 'user_data_dir' => 'profile\\interactive9201']
                 ]
@@ -100,67 +87,67 @@ class GeneratedBehatConfigTest extends TestCase
     }
 
     /**
-     * Keeps the base config's application URL and includes an executable only when supplied.
+     * A configured attached browser: only its name and an EMPTY config go into the browser node - no class,
+     * no endpoint, no base_url - so the child builds exactly the definition the coordinator resolved, while
+     * Mink gets the manager's application URL. The empty config is required, see the merge test below.
      */
-    public function testLocalWithoutBaseUrlLeavesTheMinkBaseUrlToTheBaseConfig(): void
-    {
-        $extensions = GeneratedBehatConfig::buildExtensions($this->local(), 9201, 'profile\\interactive9201', 'chrome.exe');
-
-        $this->assertArrayNotHasKey('base_url', $extensions[self::MINK]);
-        $this->assertSame('chrome.exe', $extensions[self::FORMATTER]['browser']['config']['executable']);
-        $this->assertArrayNotHasKey('run_uid', $extensions[self::FORMATTER]);
-        $this->assertArrayNotHasKey('lane_id', $extensions[self::FORMATTER]);
-    }
-
-    /**
-     * Keeps forced remote children on the CLI-selected manager and its browser-facing URL.
-     */
-    public function testAttachedBrowserFromTheCliWritesEndpointAndBaseUrlAndForcesTheClass(): void
-    {
-        $extensions = GeneratedBehatConfig::buildExtensions(
-            $this->remote(), 0, '', 'ignored\\chrome.exe', 'http://localhost:9405', 'http://localhost/exface/exface'
-        );
-
-        $this->assertSame('http://localhost:9405', $extensions[self::MINK]['sessions']['CHROME_DEBUG_API']['chrome']['api_url']);
-        $this->assertSame('http://localhost/exface/exface/', $extensions[self::MINK]['base_url']);
-        $this->assertSame(
-            [
-                'manager' => RemoteChromeManager::class,
-                'name' => null,
-                'config' => ['endpoint' => 'http://localhost:9405', 'base_url' => 'http://localhost/exface/exface']
-            ],
-            $extensions[self::FORMATTER]['browser']
-        );
-        $this->assertArrayNotHasKey('run_uid', $extensions[self::FORMATTER]);
-        $this->assertArrayNotHasKey('lane_id', $extensions[self::FORMATTER]);
-    }
-
-    /**
-     * A configured attached browser: no CLI values are copied, the class is left to the child, and the
-     * child gets the name of the definition the coordinator resolved instead of re-deciding it.
-     */
-    public function testAttachedBrowserFromConfigWritesNoCliValuesAndHandsTheNameToTheChild(): void
+    public function testAttachedBrowserFromConfigWritesOnlyItsNameAnEmptyConfigAndNoManager(): void
     {
         $extensions = GeneratedBehatConfig::buildExtensions($this->namedRemote(), 0, '');
 
-        $this->assertSame(['manager' => null, 'name' => 'azure-chrome', 'config' => []], $extensions[self::FORMATTER]['browser']);
+        $this->assertSame(['name' => 'azure-chrome', 'config' => []], $extensions[self::FORMATTER]['browser']);
+        $this->assertArrayNotHasKey('manager', $extensions[self::FORMATTER]['browser']);
+        $this->assertSame('http://localhost:9405', $extensions[self::MINK]['sessions']['CHROME_DEBUG_API']['chrome']['api_url']);
         $this->assertSame('http://localhost/exface/exface/', $extensions[self::MINK]['base_url']);
+        $this->assertArrayNotHasKey('run_uid', $extensions[self::FORMATTER]);
+        $this->assertArrayNotHasKey('lane_id', $extensions[self::FORMATTER]);
+    }
+
+    /**
+     * The generated attached-browser node, after the YAML round trip, merged over the shipped BaseConfig.yml
+     * the way Behat merges imports: one Processor run over the extension's configuration tree with the base
+     * config first. The base config's per-run defaults (port, user_data_dir) must not survive - an attached
+     * manager rejects them as unknown settings ('No setter method found for UXON property "port"').
+     *
+     * The resolved settings are checked too: the remote manager is selected by its name alone and receives
+     * no settings at all.
+     */
+    public function testGeneratedAttachedBrowserNodeReplacesTheBaseConfigsPerRunDefaults(): void
+    {
+        $baseFile = dirname(__DIR__, 4) . DIRECTORY_SEPARATOR . 'Behat' . DIRECTORY_SEPARATOR . 'BaseConfig.yml';
+        $base = Yaml::parseFile($baseFile)['default']['extensions'][self::FORMATTER];
+        $this->assertNotEmpty($base['browser']['config'], 'The test needs base defaults that could survive the merge');
+
+        $path = tempnam(sys_get_temp_dir(), 'bdt_config_');
+        $this->assertNotFalse($path);
+        try {
+            GeneratedBehatConfig::write($path, $baseFile, 'merge test', GeneratedBehatConfig::buildExtensions($this->namedRemote(), 0, '', 'run-uid', 'run-uid_interactive1'));
+            $generated = Yaml::parse((string) file_get_contents($path))['default']['extensions'][self::FORMATTER];
+        } finally {
+            unlink($path);
+        }
+
+        $tree = new TreeBuilder('database_formatter');
+        (new DatabaseFormatterExtension())->configure($tree->getRootNode());
+        $merged = (new Processor())->process($tree->buildTree(), [$base, $generated]);
+
+        $this->assertSame([], $merged['browser']['config']);
+        $this->assertSame('azure-chrome', $merged['browser']['name']);
+        [$manager, $config, , $name] = DatabaseFormatterExtension::resolveBrowserSettings($merged);
+        $this->assertNull($manager);
+        $this->assertSame([], $config);
+        $this->assertSame('azure-chrome', $name);
     }
 
     /**
      * Detects serialization changes that would alter lane identities or Windows paths after parsing.
      */
-    #[DataProvider('laneExecutables')]
-    public function testLaneConfigRoundTripPreservesAllValues(string $chromePath): void
+    public function testLaneConfigRoundTripPreservesAllValues(): void
     {
         $profile = "data\\axenox\\BDT\\chrome_profiles\\run's-id_lane2";
         $extensions = GeneratedBehatConfig::buildExtensions(
-            $this->local(), 9252, $profile, $chromePath, '', '', 'run-uid', 'run-uid_lane2'
+            $this->local(), 9252, $profile, 'run-uid', 'run-uid_lane2'
         );
-        $browserConfig = ['port' => 9252, 'user_data_dir' => $profile];
-        if ($chromePath !== '') {
-            $browserConfig['executable'] = $chromePath;
-        }
         $expected = [
             'imports' => ['Custom Behat.yml'],
             'default' => ['extensions' => [
@@ -168,7 +155,7 @@ class GeneratedBehatConfigTest extends TestCase
                     'sessions' => ['CHROME_DEBUG_API' => ['chrome' => ['api_url' => 'http://127.0.0.1:9252']]]
                 ],
                 DatabaseFormatterExtension::class => [
-                    'browser' => ['manager' => null, 'name' => 'local-chrome', 'config' => $browserConfig],
+                    'browser' => ['name' => 'local-chrome', 'config' => ['port' => 9252, 'user_data_dir' => $profile]],
                     'run_uid' => 'run-uid',
                     'lane_id' => 'run-uid_lane2'
                 ]
@@ -188,23 +175,12 @@ class GeneratedBehatConfigTest extends TestCase
     }
 
     /**
-     * Checks both inheritance from app config and an explicit path containing YAML-sensitive characters.
-     */
-    public static function laneExecutables(): array
-    {
-        return [
-            'configured executable is not copied' => [''],
-            'CLI executable survives unchanged' => ["C:\\Program Files\\Tester's Chrome\\chrome.exe"]
-        ];
-    }
-
-    /**
      * Ensures each attach-mode identity is emitted only when that parameter was supplied.
      */
     public function testRunAndLaneIdentitiesAreIndependentlyOptional(): void
     {
-        $runOnly = GeneratedBehatConfig::buildExtensions($this->local(), 9252, 'profile', '', '', '', 'run-uid');
-        $laneOnly = GeneratedBehatConfig::buildExtensions($this->local(), 9252, 'profile', '', '', '', null, 'lane2');
+        $runOnly = GeneratedBehatConfig::buildExtensions($this->local(), 9252, 'profile', 'run-uid');
+        $laneOnly = GeneratedBehatConfig::buildExtensions($this->local(), 9252, 'profile', null, 'lane2');
 
         $this->assertSame('run-uid', $runOnly[DatabaseFormatterExtension::class]['run_uid']);
         $this->assertArrayNotHasKey('lane_id', $runOnly[DatabaseFormatterExtension::class]);
@@ -219,7 +195,7 @@ class GeneratedBehatConfigTest extends TestCase
     public function testInteractiveRunWritesRunAndLaneIdentityUnderTheBaseConfigKey(): void
     {
         $extensions = GeneratedBehatConfig::buildExtensions(
-            $this->local(), 9201, 'profile\\interactive9201', '', '', '', 'run-uid', LaneNaming::interactiveLaneId('run-uid', 3)
+            $this->local(), 9201, 'profile\\interactive9201', 'run-uid', LaneNaming::interactiveLaneId('run-uid', 3)
         );
 
         $this->assertArrayHasKey(DatabaseFormatterExtension::class, $extensions);

@@ -273,8 +273,8 @@ class BrowserManagerFactoryTest extends TestCase
     }
 
     /**
-     * --chrome_endpoint forces RemoteChromeManager while the default is local: the local settings would fail
-     * on the remote class, and the ad-hoc browser is not the named one.
+     * An explicit RemoteChromeManager (the legacy `chrome` node with an endpoint) while the default is local:
+     * the local settings would fail on the remote class, and the ad-hoc browser is not the named one.
      */
     public function testExplicitClassDifferentFromTheDefinitionsManagerGetsNoDefinitionConfigAndNoName(): void
     {
@@ -310,7 +310,7 @@ class BrowserManagerFactoryTest extends TestCase
     }
 
     /**
-     * A broken default must not block a --chrome_endpoint run, which never uses it.
+     * A broken default must not block a run with an explicit class (legacy `chrome` node), which never uses it.
      */
     #[DataProvider('brokenDefaults')]
     public function testExplicitClassIgnoresABrokenDefaultDefinition(array $options): void

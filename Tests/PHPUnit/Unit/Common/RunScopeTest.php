@@ -211,7 +211,7 @@ class RunScopeTest extends TestCase
     {
         $feature = $this->root . DIRECTORY_SEPARATOR . 'alpha' . DIRECTORY_SEPARATOR . 'a.feature';
 
-        $command = $this->scope()->describeInvocation('axenox.BDT:RunParallel', null, $feature, 'alpha', ['base_url' => '']);
+        $command = $this->scope()->describeInvocation('axenox.BDT:RunParallel', null, $feature, 'alpha', [RunOptions::BROWSER => '']);
 
         $this->assertSame(
             'vendor/bin/action axenox.BDT:RunParallel --feature=' . $this->fixtureName() . '/alpha/a.feature --suite=alpha',

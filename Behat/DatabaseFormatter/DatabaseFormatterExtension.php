@@ -40,9 +40,10 @@ class DatabaseFormatterExtension implements Extension
      * Declares the `browser` settings node and, for one more release, the legacy `chrome` node.
      *
      * WHY BOTH: `browser` mirrors one entry of the app-config key BROWSER.DEFINITIONS - `name` is the entry
-     * the coordinator resolved (NULL means BROWSER.DEFAULT, e.g. for a direct `vendor\bin\behat` run),
-     * `manager` forces a class only when the CLI forced one (--chrome_endpoint), and `config` holds only
-     * per-run values the generated Behat configs inject (port, profile dir, CLI overrides). `config` is a
+     * the coordinator resolved (NULL means BROWSER.DEFAULT, e.g. for a direct `vendor\bin\behat` run), and
+     * `config` holds only per-run values the generated Behat configs inject (port, profile dir). The
+     * generated configs no longer write `manager`; a class reaches the formatter only from a hand-written
+     * behat.yml - in practice from the legacy `chrome` node mapping below. `config` is a
      * free-form node because its valid keys are defined by the selected manager class, which rejects
      * unknown ones itself. The `chrome` node stays accepted so existing hand-written behat.yml files keep
      * working; see resolveBrowserSettings().
@@ -82,8 +83,14 @@ class DatabaseFormatterExtension implements Extension
      * Rules: `browser` wins when both nodes carry settings (a warning says the `chrome` node is ignored).
      * Otherwise `chrome` maps to browser.config with empty values dropped, and a non-empty chrome.endpoint
      * selects RemoteChromeManager, exactly as the old endpoint heuristic did. browser.name is passed through
-     * unchanged in every case: the `chrome` node cannot express a name, and the name does not count as
-     * "browser node present", so the legacy mapping stays exactly as it was.
+     * unchanged in every case.
+     *
+     * WHY A NON-EMPTY browser.name COUNTS AS "browser NODE PRESENT": the generated configs write only
+     * `browser: { name: ... }` for a remote browser. If the base behat.yml still had a `chrome` node with an
+     * endpoint, the mapping used to return RemoteChromeManager together with that name, and the factory
+     * refused the pair ("both an explicit manager class and a browser name") - every remote run on such an
+     * installation died at Behat startup. The name is the coordinator's resolved choice, so it must win over
+     * a hand-written legacy node, exactly like browser.manager or browser.config do.
      *
      * @param array $config The processed extension configuration
      * @return array{0: ?string, 1: array, 2: string[], 3: ?string} Manager class (or NULL), manager config,
@@ -105,7 +112,7 @@ class DatabaseFormatterExtension implements Extension
             return [$manager, $browserConfig, [], $name];
         }
 
-        if ($manager !== null || $browserConfig !== []) {
+        if ($manager !== null || $browserConfig !== [] || $name !== null) {
             return [$manager, $browserConfig, [
                 'The DatabaseFormatterExtension "chrome" node is ignored because the "browser" node is present. '
                 . 'Remove the deprecated "chrome" node.'

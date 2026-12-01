@@ -398,8 +398,8 @@ final class RunScope
      * Refuses, at the start of a run, any option value that the Test Runs console would refuse to re-run.
      *
      * WHY IT EXISTS: the rerun button replays the recorded behat_command through the console's allow-list
-     * (RerunCommandPolicy). A value that RunTest / RunParallel accept and record - a chrome_endpoint with a
-     * query string, a tag containing "+" - but the policy refuses, produced a run that could never be
+     * (RerunCommandPolicy). A value that RunTest / RunParallel accept and record - a tag containing a
+     * character the policy does not allow - but the policy refuses, produced a run that could never be
      * repeated from the page, and the only symptom was a bare "Command not allowed!" long after the run had
      * ended. Failing here, before any port, run row or browser exists, moves that failure to the moment the
      * operator can still fix the input.

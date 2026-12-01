@@ -45,10 +45,11 @@ class RerunConsoleAllowListTest extends TestCase
             'quoted negation and grouping' => ['vendor/bin/action axenox.BDT:RunTest --tags="~@Foo&&(@Bar||@Baz)"'],
             'suite and feature' => ['vendor/bin/action axenox.BDT:RunParallel --suite=my.APP --feature=vendor/my/app/Tests/Behat/Features/Example.feature'],
             'no options' => ['vendor/bin/action axenox.BDT:RunTest'],
-            'quoted value with whitespace and bare URL' => ['vendor/bin/action axenox.BDT:RunTest --tags="@Foo @Bar" --chrome_endpoint=https://host.example:9222/path'],
+            'quoted value with whitespace and bare path' => ['vendor/bin/action axenox.BDT:RunTest --tags="@Foo @Bar" --feature=vendor/my/app/Example.feature'],
             'bare tag with namespace colons' => ['vendor/bin/action axenox.BDT:RunTest --tags=@Group::Name'],
-            'URL with a query string' => ['vendor/bin/action axenox.BDT:RunTest --chrome_endpoint="https://host.example:9222/path?x=1&y=2"'],
-            'bare URL with a query string' => ['vendor/bin/action axenox.BDT:RunTest --chrome_endpoint=https://host.example:9222/path?x=1'],
+            'quoted value with a question mark, equals sign and ampersand' => ['vendor/bin/action axenox.BDT:RunTest --tags="@Foo?x=1&y=2"'],
+            'bare value with a question mark and equals sign' => ['vendor/bin/action axenox.BDT:RunTest --tags=@Foo?x=1'],
+            'browser name' => ['vendor/bin/action axenox.BDT:RunParallel --tags=@Foo --browser=azure-chrome'],
             'bare tag with a plus' => ['vendor/bin/action axenox.BDT:RunTest --tags=@Foo+Bar'],
             'quoted tag with a plus and a question mark' => ['vendor/bin/action axenox.BDT:RunTest --tags="@Foo+Bar && @Baz?"'],
             'bare tag with umlauts and sharp s' => ['vendor/bin/action axenox.BDT:RunTest --tags=@Flächen_Maßnahmen'],
@@ -146,9 +147,8 @@ class RerunConsoleAllowListTest extends TestCase
     }
 
     /**
-     * Every recorded option, with representative values, passes: suite, feature, and the options RunTest adds
-     * (chrome_endpoint, base_url). A query string is not among the endpoint values: normalizeEndpoint() already
-     * refuses one before RunTest records anything.
+     * Every recorded option, with representative values, passes: suite, feature, and --browser, the only
+     * option the actions record besides the scope selectors.
      */
     #[DataProvider('recordedOptionSets')]
     public function testEveryRecordedOptionPassesTheAllowList(string $action, ?string $tags, ?string $feature, ?string $suite, array $extra): void
@@ -169,8 +169,8 @@ class RerunConsoleAllowListTest extends TestCase
             'RunParallel: feature and suite' => ['axenox.BDT:RunParallel', null, $feature, 'my.APP', []],
             'RunParallel: tags and feature' => ['axenox.BDT:RunParallel', '@Foo && ~@Bar', $feature, null, []],
             'RunTest: all selectors' => ['axenox.BDT:RunTest', '@Foo+Bar,@Baz', $feature, 'my.APP', []],
-            'RunTest: chrome_endpoint with a path' => ['axenox.BDT:RunTest', '@Foo', null, null, ['chrome_endpoint' => 'https://host.example:9222/chrome/api']],
-            'RunTest: base_url' => ['axenox.BDT:RunTest', '@Foo', null, null, ['base_url' => 'http://app.example/exface/']],
+            'RunTest: browser' => ['axenox.BDT:RunTest', '@Foo', null, null, ['browser' => 'azure-chrome']],
+            'RunParallel: browser' => ['axenox.BDT:RunParallel', '@Foo', null, null, ['browser' => 'local_chrome-2']],
             'RunTest: feature path with spaces and parentheses' => ['axenox.BDT:RunTest', null, 'C:\\Program Files (x86)\\my app\\Example.feature', null, []],
             'RunTest: tag and feature path with umlauts' => ['axenox.BDT:RunTest', '@Flächen_Maßnahmen', 'vendor/my/app/Tests/Behat/Features/Flurstücke_Übersicht.feature', null, []],
         ];
@@ -208,8 +208,7 @@ class RerunConsoleAllowListTest extends TestCase
             'tags' => '@a%s@b',
             'suite' => 'my%sAPP',
             'feature' => 'vendor/my/app/Ex%s.feature',
-            'chrome_endpoint' => 'https://host.example%s9222',
-            'base_url' => 'http://app.example%sx/'
+            'browser' => 'azure%schrome'
         ];
         $characters = [
             'semicolon' => ';', 'dollar' => '$', 'backtick' => '`', 'double quote' => '"', 'percent' => '%',

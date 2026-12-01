@@ -18,9 +18,6 @@ final class RunOptions
     public const FEATURE = 'feature';
     public const SUITE = 'suite';
     public const BEHAT_CONFIG = 'behat_config';
-    public const CHROME_PATH = 'chrome_path';
-    public const CHROME_ENDPOINT = 'chrome_endpoint';
-    public const BASE_URL = 'base_url';
     public const BROWSER = 'browser';
 
     /**

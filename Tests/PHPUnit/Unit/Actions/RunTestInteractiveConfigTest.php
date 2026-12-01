@@ -2,16 +2,14 @@
 namespace axenox\BDT\Tests\PHPUnit\Unit\Actions;
 
 use axenox\BDT\BDTApp;
+use axenox\BDT\Actions\RunParallel;
 use axenox\BDT\Actions\RunTest;
 use axenox\BDT\Behat\BrowserManagers\BrowserManagerFactory;
 use axenox\BDT\Behat\BrowserManagers\LocalChromeManager;
 use axenox\BDT\Behat\BrowserManagers\RemoteChromeManager;
-use axenox\BDT\Behat\Common\GeneratedBehatConfig;
 use axenox\BDT\Behat\Common\RunScope;
 use axenox\BDT\Exceptions\RunConstraintException;
-use exface\Core\CommonLogic\UxonObject;
 use exface\Core\CommonLogic\Workbench;
-use exface\Core\Exceptions\UxonMapError;
 use exface\Core\Exceptions\RuntimeException;
 use exface\Core\Interfaces\DataSources\DataTransactionInterface;
 use exface\Core\Interfaces\Tasks\ResultMessageStreamInterface;
@@ -19,14 +17,14 @@ use exface\Core\Interfaces\Tasks\TaskInterface;
 use exface\Core\Interfaces\WorkbenchInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Yaml\Yaml;
 
 /**
- * Covers what RunTest hands to the coordinator manager before generating its config.
+ * Covers how RunTest resolves its inputs and which browser settings it hands to the Behat child.
  *
- * WHY: --base_url means two different things. For an attached (remote) browser it is the manager's own
- * base_url setting; for a browser BDT launches itself it is only the Mink base_url. Handing it to a local
- * manager is rejected as an unknown setting, and writing it into the wrong place silently points the
- * browser at the wrong application URL. An attached browser must also never receive a local executable.
+ * WHY: every browser is a named definition selected with --browser (or BROWSER.DEFAULT). The action must
+ * offer no other way of describing a browser, and the generated config must carry only the name and per-run
+ * values, so the child builds exactly the definition the action resolved.
  *
  * The workbench is a real, unstarted one; the browser settings are set in memory on its BDT app config. The
  * task, transaction and result stream handed to performImmediately() are plain value objects of the action
@@ -64,11 +62,10 @@ class RunTestInteractiveConfigTest extends TestCase
     /**
      * Creates a throwaway base config inside the REAL installation root.
      *
-     * WHY: behat_config is resolved in performImmediately() before chrome_path and must live in the
-     * installation root (the same rule as RunParallel). A test that only needs to get past that check to
-     * reach the chrome_path validation therefore needs a config that satisfies the rule - an arbitrary
-     * existing file elsewhere is refused. The unique name keeps parallel test runs from sharing it, and
-     * tearDown removes it even when the test fails.
+     * WHY: behat_config is resolved in performImmediately() and must live in the installation root (the same
+     * rule as RunParallel). A test that only needs to get past that check therefore needs a config that
+     * satisfies the rule - an arbitrary existing file elsewhere is refused. The unique name keeps parallel
+     * test runs from sharing it, and tearDown removes it even when the test fails.
      */
     protected function setUp(): void
     {
@@ -116,12 +113,12 @@ class RunTestInteractiveConfigTest extends TestCase
     /**
      * Browser settings with one local default browser "local-chrome".
      */
-    private function localBrowser(string $executable = 'base\\chrome.exe'): array
+    private function localBrowser(): array
     {
         return [
             'BROWSER.DEFAULT' => 'local-chrome',
             'BROWSER.DEFINITIONS' => [
-                'local-chrome' => ['manager' => LocalChromeManager::class, 'config' => ['executable' => $executable]]
+                'local-chrome' => ['manager' => LocalChromeManager::class, 'config' => ['executable' => 'base\\chrome.exe']]
             ]
         ];
     }
@@ -133,12 +130,29 @@ class RunTestInteractiveConfigTest extends TestCase
     {
         return [
             'BROWSER.DEFAULT' => 'azure-chrome',
-            'BROWSER.DEFINITIONS' => [
-                'azure-chrome' => [
-                    'manager' => RemoteChromeManager::class,
-                    'config' => ['endpoint' => 'http://localhost:9405', 'base_url' => 'http://app/']
-                ]
-            ]
+            'BROWSER.DEFINITIONS' => ['azure-chrome' => self::remoteDefinition()]
+        ];
+    }
+
+    /**
+     * Browser settings with a local default "local-chrome" and an attached "azure-chrome" next to it, so a
+     * test can select the remote one with --browser.
+     */
+    private function localAndRemoteBrowsers(): array
+    {
+        $options = $this->localBrowser();
+        $options['BROWSER.DEFINITIONS']['azure-chrome'] = self::remoteDefinition();
+        return $options;
+    }
+
+    /**
+     * The definition of the attached browser "azure-chrome".
+     */
+    private static function remoteDefinition(): array
+    {
+        return [
+            'manager' => RemoteChromeManager::class,
+            'config' => ['endpoint' => 'http://localhost:9405', 'base_url' => 'http://app/']
         ];
     }
 
@@ -173,106 +187,19 @@ class RunTestInteractiveConfigTest extends TestCase
         );
     }
 
-    // --- buildCoordinatorOverrides ---
-
-    public function testBaseUrlIsPassedToAnAttachedManager(): void
-    {
-        $this->assertSame(
-            ['endpoint' => 'http://localhost:9405', 'base_url' => 'http://app/'],
-            RunTest::buildCoordinatorOverrides(true, 'http://localhost:9405', 'http://app/', '')
-        );
-    }
-
-    public function testBaseUrlIsNotPassedToALocalManager(): void
-    {
-        $this->assertSame(
-            ['executable' => 'chrome.exe'],
-            RunTest::buildCoordinatorOverrides(false, '', 'http://app/', 'chrome.exe')
-        );
-    }
-
-    /**
-     * Attached managers must not receive the local-only executable even when both CLI options are set.
-     */
-    public function testChromePathIsIgnoredForAnAttachedManager(): void
-    {
-        $overrides = RunTest::buildCoordinatorOverrides(true, 'http://localhost:9405', 'http://app/', 'missing\\chrome.exe');
-        $this->assertSame(['endpoint' => 'http://localhost:9405', 'base_url' => 'http://app/'], $overrides);
-        $workbench = $this->workbench($this->localBrowser('configured\\chrome.exe'));
-        $manager = BrowserManagerFactory::create($workbench, new UxonObject($overrides), RemoteChromeManager::class);
-        $this->assertInstanceOf(RemoteChromeManager::class, $manager);
-        $extensions = GeneratedBehatConfig::buildExtensions($manager, 0, '', 'missing\\chrome.exe', 'http://localhost:9405', 'http://app/');
-        $this->assertArrayNotHasKey('executable', $extensions[self::FORMATTER]['browser']['config']);
-    }
-
-    /**
-     * Locally owned browsers still receive the executable selected by the operator.
-     */
-    public function testChromePathIsPassedToALocalManager(): void
-    {
-        $overrides = RunTest::buildCoordinatorOverrides(false, '', '', 'custom\\chrome.exe');
-        $this->assertSame(['executable' => 'custom\\chrome.exe'], $overrides);
-        $manager = BrowserManagerFactory::create($this->workbench(), new UxonObject($overrides));
-        $this->assertSame('custom\\chrome.exe', $manager->getExecutable());
-    }
-
-    /**
-     * An unused path must not be validated before the remote CLI run starts.
-     */
-    public function testForcedRemoteIgnoresMissingChromePathDuringImmediateValidation(): void
-    {
-        $workbench = $this->workbench();
-        $arguments = $this->validateInputs($workbench, [
-            'tags' => '@test_7',
-            'behat_config' => $this->behatConfig,
-            'chrome_path' => 'missing\\chrome.exe',
-            'chrome_endpoint' => 'http://localhost:9405',
-            'base_url' => 'http://app/'
-        ]);
-        $this->assertSame('missing\\chrome.exe', $arguments[2]);
-        $this->assertSame('http://localhost:9405', $arguments[6]);
-    }
-
-    /**
-     * A configured attached manager must also ignore an unused, nonexistent local path.
-     */
-    public function testConfiguredRemoteIgnoresMissingChromePathDuringImmediateValidation(): void
-    {
-        $workbench = $this->workbench($this->remoteBrowser());
-        $arguments = $this->validateInputs($workbench, [
-            'tags' => '@test_7',
-            'behat_config' => $this->behatConfig,
-            'chrome_path' => 'missing\\chrome.exe'
-        ]);
-        $this->assertSame('missing\\chrome.exe', $arguments[2]);
-    }
-
-    /**
-     * Local runs must still reject a missing explicit executable before starting any browser.
-     */
-    public function testLocalRunRejectsMissingChromePathDuringImmediateValidation(): void
-    {
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('chrome_path is not a file');
-        $this->validateInputs($this->workbench(), [
-            'tags' => '@test_7',
-            'behat_config' => $this->behatConfig,
-            'chrome_path' => 'missing\\chrome.exe'
-        ]);
-    }
+    // --- inputs resolved in performImmediately() ---
 
     /**
      * A base config outside the installation root is refused, because the generated config imports it
      * by file name only and would silently get the root behat.yml instead.
      */
-    public function testBehatConfigOutsideTheInstallationRootIsRefusedBeforeChromePath(): void
+    public function testBehatConfigOutsideTheInstallationRootIsRefused(): void
     {
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('behat_config must live in the installation root');
         $this->validateInputs($this->workbench(), [
             'tags' => '@test_7',
-            'behat_config' => __FILE__,
-            'chrome_path' => 'missing\\chrome.exe'
+            'behat_config' => __FILE__
         ]);
     }
 
@@ -291,64 +218,66 @@ class RunTestInteractiveConfigTest extends TestCase
     }
 
     /**
-     * Same for a value the endpoint normalizer lets through (a URL path may contain ";" or "$") but the
-     * console would refuse.
+     * Neither action offers a way to describe a browser on the command line: a browser is selected by name
+     * only. The removed options must not come back - Symfony Console then refuses them loudly instead of a
+     * run silently using a browser no definition describes.
      */
-    public function testAnEndpointTheRerunConsoleWouldRefuseIsRefusedAtStart(): void
+    #[DataProvider('runActions')]
+    public function testNoCliOptionDescribesABrowser(string $actionClass): void
     {
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('--chrome_endpoint value cannot be re-run from the Test Runs console');
-        $this->validateInputs($this->workbench(), [
+        $action = new $actionClass($this->workbench()->getApp(BDTApp::APP_ALIAS));
+        $names = array_map(static fn($option) => $option->getName(), $action->getCliOptions());
+
+        foreach (['chrome_path', 'chrome_endpoint', 'base_url'] as $removed) {
+            $this->assertNotContains($removed, $names, $actionClass . ' must not declare --' . $removed);
+        }
+        $this->assertContains('browser', $names);
+    }
+
+    /**
+     * The two run actions.
+     */
+    public static function runActions(): array
+    {
+        return ['RunTest' => [RunTest::class], 'RunParallel' => [RunParallel::class]];
+    }
+
+    /**
+     * A remote definition selected with --browser: the generated config hands the child its name and nothing
+     * else in the browser node - no class, no endpoint, no base_url - while Mink gets the definition's
+     * application URL.
+     *
+     * The coordinator is built the way runInteractive() builds it, from the configuration and the resolved
+     * name only; driving the whole deferred phase would need a run row and a reachable browser.
+     */
+    public function testARemoteDefinitionSelectedByNameGeneratesItsNameAndNoManager(): void
+    {
+        $workbench = $this->workbench($this->localAndRemoteBrowsers());
+        $arguments = $this->validateInputs($workbench, [
             'tags' => '@test_7',
             'behat_config' => $this->behatConfig,
-            'chrome_endpoint' => 'http://localhost:9405/a;b',
-            'base_url' => 'http://app/'
+            'browser' => 'azure-chrome'
         ]);
-    }
+        $coordinator = BrowserManagerFactory::create($workbench, null, null, $arguments[5]);
 
-    /**
-     * The remote CLI case must tell the operator why the supplied executable is ignored.
-     */
-    public function testForcedRemoteReportsIgnoredChromePathInRunOutput(): void
-    {
-        $action = $this->action($this->workbench());
-        $method = new \ReflectionMethod(RunTest::class, 'performDeferred');
-        $method->setAccessible(true);
-        $output = $method->invoke($action, '', '', 'missing\\chrome.exe', '', '@test_7', '', 'http://localhost:9405', '');
+        $configPath = (new \ReflectionMethod(RunTest::class, 'writeInteractiveConfig'))->invoke(
+            $this->action($workbench),
+            $workbench->getInstallationPath(),
+            $this->behatConfig,
+            $coordinator,
+            0,
+            'run-uid',
+            1
+        );
+        try {
+            $extensions = Yaml::parse((string) file_get_contents($configPath))['default']['extensions'];
+        } finally {
+            @unlink($configPath);
+        }
 
-        $this->assertSame("===== BDT interactive run =====\n", $output->current());
-        $output->next();
-        $this->assertSame("INFO: --chrome_path ignored because --chrome_endpoint is set.\n", $output->current());
-    }
-
-    /**
-     * An attached manager from app configuration also explains why the local path is unused.
-     */
-    public function testConfiguredRemoteReportsIgnoredChromePathInRunOutput(): void
-    {
-        $workbench = $this->workbench($this->remoteBrowser());
-        $action = $this->action($workbench);
-        $method = new \ReflectionMethod(RunTest::class, 'performDeferred');
-        $method->setAccessible(true);
-        $output = $method->invoke($action, '', '', 'missing\\chrome.exe', '', '@test_7');
-
-        $this->assertSame("===== BDT interactive run =====\n", $output->current());
-        $output->next();
-        $this->assertSame("INFO: --chrome_path ignored because the configured browser is attached.\n", $output->current());
-    }
-
-    public function testALocalManagerRejectsBaseUrlAsUnknownSetting(): void
-    {
-        // This is exactly what buildCoordinatorOverrides() must prevent for a local manager.
-        $this->expectException(UxonMapError::class);
-        BrowserManagerFactory::create($this->workbench(), new UxonObject(['base_url' => 'http://app/']));
-    }
-
-    public function testCoordinatorForALocalManagerWithBaseUrlIsBuildable(): void
-    {
-        $overrides = RunTest::buildCoordinatorOverrides(false, '', 'http://app/', '');
-
-        $this->assertInstanceOf(LocalChromeManager::class, BrowserManagerFactory::create($this->workbench(), new UxonObject($overrides)));
+        $this->assertSame(['name' => 'azure-chrome', 'config' => []], $extensions[self::FORMATTER]['browser']);
+        $this->assertArrayNotHasKey('manager', $extensions[self::FORMATTER]['browser']);
+        $this->assertSame('http://app/', $extensions['Behat\\MinkExtension']['base_url']);
     }
 
     // --- constraints raised while the inputs are resolved ---
@@ -398,72 +327,6 @@ class RunTestInteractiveConfigTest extends TestCase
         $this->assertSame([], $chunks);
     }
 
-    public function testBrowserTogetherWithChromeEndpointIsAConstraint(): void
-    {
-        [, $error] = $this->runBothPhases($this->workbench(), [
-            'tags' => '@test_7',
-            'behat_config' => $this->behatConfig,
-            'browser' => 'local-chrome',
-            'chrome_endpoint' => 'http://localhost:9405'
-        ]);
-
-        $this->assertInstanceOf(RunConstraintException::class, $error);
-        $this->assertStringStartsWith('--browser and --chrome_endpoint cannot be combined', $error->getMessage());
-    }
-
-    /**
-     * --chrome_endpoint without --base_url is refused on every config path, before anything is streamed:
-     * the definitions path reads no configuration for it, and a legacy REMOTE.BASE_URL must not be used either.
-     */
-    #[DataProvider('endpointConfigs')]
-    public function testChromeEndpointWithoutBaseUrlIsAConstraint(string $configKind): void
-    {
-        $options = $configKind === 'legacy'
-            ? ['REMOTE.CHROME_ENDPOINT' => 'http://legacy:9222', 'REMOTE.BASE_URL' => 'http://legacy-app/']
-            : $this->localBrowser();
-        [$arguments, $error, $chunks] = $this->runBothPhases($this->workbench($options), [
-            'tags' => '@test_7',
-            'behat_config' => $this->behatConfig,
-            'chrome_endpoint' => 'http://localhost:9405'
-        ]);
-
-        $this->assertSame([], $arguments);
-        $this->assertInstanceOf(RunConstraintException::class, $error);
-        $this->assertSame(
-            '--chrome_endpoint selects an ad-hoc remote browser and needs --base_url as well: the application URL as seen by that browser.',
-            $error->getMessage()
-        );
-        $this->assertSame([], $chunks);
-    }
-
-    /**
-     * Both address options together pass the check, on both config paths.
-     */
-    #[DataProvider('endpointConfigs')]
-    public function testChromeEndpointWithBaseUrlIsAccepted(string $configKind): void
-    {
-        $options = $configKind === 'legacy'
-            ? ['REMOTE.CHROME_ENDPOINT' => 'http://legacy:9222', 'REMOTE.BASE_URL' => 'http://legacy-app/']
-            : $this->localBrowser();
-        $arguments = $this->validateInputs($this->workbench($options), [
-            'tags' => '@test_7',
-            'behat_config' => $this->behatConfig,
-            'chrome_endpoint' => 'http://localhost:9405',
-            'base_url' => 'http://app/'
-        ]);
-
-        $this->assertSame('http://localhost:9405', $arguments[6]);
-        $this->assertSame('http://app/', $arguments[7]);
-    }
-
-    /**
-     * The definitions path and a legacy REMOTE.* configuration.
-     */
-    public static function endpointConfigs(): array
-    {
-        return ['definitions' => ['definitions'], 'legacy REMOTE.*' => ['legacy']];
-    }
-
     /**
      * An unknown --browser is refused at handle() time, before anything is streamed or persisted.
      */
@@ -489,8 +352,8 @@ class RunTestInteractiveConfigTest extends TestCase
         $named = $this->validateInputs($this->workbench(), ['tags' => '@test_7', 'behat_config' => $this->behatConfig, 'browser' => 'local-chrome']);
         $default = $this->validateInputs($this->workbench(), ['tags' => '@test_7', 'behat_config' => $this->behatConfig]);
 
-        $this->assertSame('local-chrome', $named[8]);
-        $this->assertNull($default[8]);
+        $this->assertSame('local-chrome', $named[5]);
+        $this->assertNull($default[5]);
     }
 
     /**

@@ -102,7 +102,14 @@ failed instead of vanishing, and the untouched rest of the queue keeps flowing.
 
 ### Phase 0 — Input and scope
 
-* Options: `--tags`, `--feature`, `--suite`, `--behat_config`, `--browser`, `--chrome_path`.
+* Options: `--tags`, `--feature`, `--suite`, `--behat_config`, `--browser`.
+* **No option describes a browser.** Every browser - local or remote - is a named entry of
+  `BROWSER.DEFINITIONS`, selected with `--browser` or `BROWSER.DEFAULT`. The former `--chrome_path`
+  (both actions), `--chrome_endpoint` and `--base_url` (RunTest) were removed: they kept a second way of
+  selecting a browser alive (a forced class, an ad-hoc executable). A different executable is the
+  `executable` setting of a definition; a remote browser is a definition with `endpoint` and `base_url`.
+  The coordinator manager is created from the configuration and the browser name only (no runtime
+  overrides), and its executable is validated by `validateCoordinatorExecutable()` before the run row.
 * **At least one of `--tags`, `--feature`, `--suite` is mandatory.** A completely unscoped
   invocation would run the entire test base — the "looks green but ran the wrong thing" footgun.
   The guard is `RunScope::assertScopeGiven()`, shared with RunTest.
@@ -118,9 +125,11 @@ failed instead of vanishing, and the untouched rest of the queue keeps flowing.
   `BrowserManagerFactory` when the coordinator manager is created, before the run row. Every lane config
   writes the resolved name as `browser.name`, so the workers never re-decide it. A browser whose manager
   does not implement `SupportsParallelLanesInterface` is refused there as a constraint, naming the
-  configured browsers that do support lanes. An explicit manager class (only RunTest's `--chrome_endpoint`
-  passes one) is an ad-hoc browser: on the definitions path the factory reads no definition for it (empty
-  base config, name `null`), and an explicit class together with a name is refused as a programming error.
+  configured browsers that do support lanes. Neither action passes an explicit manager class. One only
+  comes from the DatabaseFormatterExtension's mapping of a legacy `chrome` node in a hand-written
+  `behat.yml`; it is an ad-hoc browser: on the definitions path the factory reads no definition for it
+  (empty base config, name `null`), and an explicit class together with a name is refused as a
+  programming error.
 * **No state carries over between tasks.** The constraint and lifecycle kept on the action object are
   cleared at the start of every task (`RunTest::performImmediately()`, `RunParallel::runCoordinator()`),
   so a reused action object never re-throws an old constraint or names an old run UID.
@@ -155,7 +164,7 @@ action call would duplicate the step and rewrite a file other Behat processes ma
 init is therefore the caller's responsibility, and a stale `base_url` after a deployment means init
 was not run.
 
-What the action does require is that the root `behat.yml` exists. `behat_config`, `chrome_path` and
+What the action does require is that the root `behat.yml` exists. `behat_config` and
 the scan roots are resolved right after the inputs are read — before any browser, port, run row or
 Chrome work — each with its own loud validation. A missing config fails with
 `behat_config is not a file: <path>. Run `vendor/bin/action axenox.BDT:Behat init` first ...`.
@@ -254,15 +263,19 @@ default:
       run_uid: '<run uid>'
       lane_id: '<run uid>_lane1'
       browser:
-        manager: null
         # The browser the coordinator resolved (--browser, else BROWSER.DEFAULT); null on the legacy path.
+        # No `manager`: the class is part of the definition the name selects.
         name: local-chrome
         config:
+          # Only per-run values; everything else (executable, headless, ...) comes from the definition.
           port: 9301
-          # Only written when --chrome_path was supplied.
-          executable: 'C:\...\chrome.exe'
           user_data_dir: 'data\axenox\BDT\chrome_profiles\<run_uid>_lane1'
 ```
+
+> **`browser.config` is always written**, for an attached browser (RunTest only) as an empty mapping
+> (`config: {  }`). It is a variable node, so it replaces the base `behat.yml`'s per-run defaults
+> (`port: 9222`, `user_data_dir`) only if the key is present; otherwise those defaults reach the remote
+> manager, which rejects them as unknown settings.
 
 > Configuration reaches the workers **only through this YAML file**. `BEHAT_PARAMS` environment
 > overrides do *not* reach extension `load()` methods — this was verified empirically.
@@ -589,7 +602,6 @@ keep running (10) / stalled (102).
 | `--suite` | one of three | Named Behat suite. May be combined with `--feature` |
 | `--behat_config` | no | Base `behat.yml` the lanes import. Defaults to the installation-root file |
 | `--browser` | no | Name of a browser from `BROWSER.DEFINITIONS`. Default: `BROWSER.DEFAULT`. Recorded in the rerun command only when given |
-| `--chrome_path` | no | Real `chrome.exe`. Overrides `executable` of the selected browser's `config` |
 
 > The coordinator lifetime is **not** a CLI option — it arrives only via the `EXFACE_TASK_TIMEOUT_SECONDS`
 > environment variable the launcher sets (see §7b). There is deliberately no `--max_runtime` option.
