@@ -106,7 +106,11 @@ Existing shared building blocks — use them instead of reimplementing:
 | Reserving ONE interactive browser session (port/profile or endpoint lock + attach), its config file key, its console line and its cleanup | `BrowserManagerInterface::reserveSession()` -> `BrowserLeaseInterface` (`getConfigFragment()`, `getConfigFileKey()`, `describe()`, idempotent `release()`) |
 | Everything browser-specific of ONE RunParallel run: up-front config check, banner value, startup sweeps, lane reservation, end-of-run cleanup (all lane browsers gone BEFORE any lane port is unlocked) | `SupportsParallelLanesInterface::validateForLanes()` / `openLaneSet()` -> `BrowserLaneSetInterface` (`describe()`, `sweepLeftovers()`, `reserveLane()`, `close()`); local: `LocalChromeLaneSet` |
 | ONE RunParallel lane: its config fragment, per-feature prepare / reset (never throws), early give-back | `BrowserLaneLeaseInterface` (`prepareForFeature()`, `resetAfterFeature()`, `release()`), implemented by `BrowserLaneLease` |
-| Age threshold of the stale-profile sweep (RunTest and RunParallel) | `LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS` |
+| Age threshold of the lane set's stale-profile sweep (at least this; never less than the longest run) | `LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS`, `RunParallel::resolveLongestRunSeconds()` |
+| Whether a browser process belongs to THIS installation (every kill decision) | `ChromeProfileReaperTrait::isProfileOfThisInstallation()` - never match on profile names or the `chrome_profiles` marker alone |
+| A port whose lock was won but which a dead run's browser of this installation still listens on; `interactive<port>` dirs of dead RunTests; doStart's leftover check | `LocalChromeLeftoverReclaimer` (`reclaimOwnLeftoverOnPort()`, `reclaimDeadInteractiveProfiles()`, `isOwnLeftover()`), created by `LocalChromeManager` and handed to `LocalChromeLaneSet` |
+| Total time one port scan may spend in reclaims | `PortProbingTrait::getLeftoverReclaimBudgetSeconds()` (10 s) |
+| Taking ONE port's lock without waiting (e.g. to prove an `interactive<port>` owner is gone) | `PortProbingTrait::reservePortLockIfFree()` |
 | PID / debugging port of a browser BDT launched itself (diagnostics only) | `OwnsBrowserProcessInterface` (`getPid()`, `getPort()`) - never assume them on `SupportsParallelLanesInterface` |
 | Lane ids, lane profile dir names, slot tokens (`<uid>_laneN`, `<uid>_interactiveN`) | `LaneNaming` |
 | Every path below `data/axenox/BDT` (logs, profiles, locks, screenshots) | `BdtPaths` |

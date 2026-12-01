@@ -125,6 +125,21 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
     private const CFG_MAX_WORKERS = 'PARALLEL.MAX_WORKERS';
     private const CFG_WORKER_IDLE_TIMEOUT = 'PARALLEL.WORKER_IDLE_TIMEOUT_SECONDS';
 
+    // File name prefix of every lane config in the installation root: written by writeLaneConfig() as
+    // <prefix><N>_<key>.yml and found again by deleteStaleLaneConfigs(), so both always mean the same files.
+    private const LANE_CONFIG_FILE_PREFIX = 'behat_scheduled_lane';
+
+    /**
+     * Minimum age (seconds) after which a lane config file of a dead run is deleted at the next start.
+     *
+     * WHY RUNPARALLEL'S OWN VALUE: lane configs are this action's artifacts, not the browser's. The only
+     * requirement is never to delete the file of a live concurrent run, i.e. the threshold must not be shorter
+     * than the longest a run may last (resolveLongestRunSeconds()). This is the fallback when that lifetime is
+     * unknown; it need not equal the browser's profile threshold.
+     */
+    private const LANE_CONFIG_STALE_AFTER_SECONDS = 6 * 3600;
+    private const SWEEP_LANE_CONFIGS = 'BDT lane config sweep';
+
     private ?RunLifecycle $lifecycle = null;
     private ?RunScope $scope = null;
     private (BrowserManagerInterface&SupportsParallelLanesInterface)|null $coordinatorManager = null;
@@ -255,6 +270,16 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
     private $diagLog = null;
 
     /**
+     * Lane config files this run wrote, keyed by lane - deleted by deleteLaneConfigs() in the close-out.
+     *
+     * WHY ON THE INSTANCE: the files are written in runFleet() but must be deleted on every exit path, which
+     * only runCoordinator()'s finally sees (as with the lane set).
+     *
+     * @var array<int,string>
+     */
+    private array $laneConfigPaths = [];
+
+    /**
      * Entry point: runs the coordinator (runCoordinator()) and presents a constraint as NOT RUN.
      *
      * WHY A WRAPPER: a constraint can surface before the run row exists (no scope, unknown --browser, a
@@ -295,8 +320,10 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      */
     private function runCoordinator(TaskInterface $task): ResultInterface
     {
-        // Cleared so a NOT RUN message of this task never names the run UID of a previous task on this object.
+        // Cleared so a NOT RUN message of this task never names the run UID of a previous task on this object,
+        // and so the close-out never deletes the lane configs of a previous task's run.
         $this->lifecycle = null;
+        $this->laneConfigPaths = [];
         // Anchor the self-imposed deadline to the process START, not to $runStart. WHY HERE AND NOT
         // LATER: the run row is only created after the input checks, browser manager setup and scope
         // resolution, so a deadline measured from $runStart would over-count the time this coordinator
@@ -405,14 +432,20 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
 
             // Reclaim browser processes and lane resources of runs that are provably no longer active
             // (identity-based, only when the active runs are known) and of anything abandoned for long
-            // (age-based, always). Which runs are active is this action's knowledge (the run table); how to
-            // reclaim their leftovers is the lane set's.
+            // (age-based, always - but never younger than the longest a run may last, so a long concurrent
+            // run is not mistaken for abandoned). Which runs are active and how long a run may last is this
+            // action's knowledge (run table, granted lifetime); how to reclaim their leftovers is the lane set's.
             //
             // WHY INSIDE THE TRY: the run row already exists here. A throw from a sweep outside the try
             // would leave the row open and escape without the run UID; inside, it becomes a coordinator
             // error that is logged, finalized and reported with the UID like every other failure.
             $activeRunUids = $this->findActiveRunUids($runUid);
-            foreach ($laneSet->sweepLeftovers($activeRunUids) as $sweepEntry) {
+            $longestRunSeconds = $this->resolveLongestRunSeconds();
+            $sweepEntries = array_merge(
+                $laneSet->sweepLeftovers($activeRunUids, $longestRunSeconds),
+                $this->deleteStaleLaneConfigs($cwd, max($longestRunSeconds ?? 0, self::LANE_CONFIG_STALE_AFTER_SECONDS))
+            );
+            foreach ($sweepEntries as $sweepEntry) {
                 $this->getWorkbench()->getLogger()->info($sweepEntry['sweep'] . ': ' . $sweepEntry['line']);
                 $this->runLog->addLine($sweepEntry['line'], 1, 'Run summary');
             }
@@ -496,6 +529,8 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
             } catch (\Throwable $e) {
                 $this->getWorkbench()->getLogger()->logException($e);
             }
+            // After the lane set: the browsers that read these files are gone. Never throws.
+            $this->deleteLaneConfigs();
         }
 
         // --- Single close-out: stage the run-log digest, then finalize exactly once. ---
@@ -728,9 +763,16 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      * WHY THE SHARED BUILDER: interactive and lane configs must use the same browser settings and
      * serializer; hand-written lane YAML previously required every setting to be maintained twice.
      *
-     * WHY THE FILE NAME IS NOT THE LEASE'S getConfigFileKey(): the lane file has always been named after the
-     * lane number (behat_scheduled_lane<N>.yml) and is overwritten every run; renaming it would change what
-     * operators find on disk.
+     * WHY THE LEASE'S getConfigFileKey() IS IN THE FILE NAME: two RunParallel runs at the same time (two
+     * coordinators, or a manual run next to the scheduled one) both have a lane 1. With a name made of the lane
+     * number alone both would write the SAME behat_scheduled_lane1.yml, so a feature of one run could start with
+     * the other run's run_uid and browser port. BrowserLeaseInterface::getConfigFileKey() promises a key that is
+     * unique among all live sessions of this installation and stable for the life of the lease (for a local
+     * browser: the locked port), so behat_scheduled_lane<N>_<key>.yml is never shared; the lane number
+     * stays in front so an operator still sees which lane a file belongs to.
+     *
+     * WHY THE PATH IS RECORDED BEFORE THE WRITE: the close-out deletes this run's lane configs
+     * (deleteLaneConfigs()); a write that fails halfway must not leave a file nobody deletes.
      *
      * NOTE: the run_uid placement below must match your CURRENT DatabaseFormatterExtension
      * config schema (top-level scalars next to the browser node).
@@ -748,9 +790,10 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // only GENERATE and PASS this lane_id - setupUser namespaces the provisioned user with it.
         $laneId = LaneNaming::laneId($runUid, $lane);
 
-        // Lane file uses a per-lane name and is overwritten each run - durable truth lives in
-        // the DB, so we deliberately do not accumulate lane files.
-        $laneConfigPath = $workingDir . DIRECTORY_SEPARATOR . 'behat_scheduled_lane' . $lane . '.yml';
+        // Durable truth lives in the DB; the file only lives as long as the run (see deleteLaneConfigs()).
+        $laneConfigPath = $workingDir . DIRECTORY_SEPARATOR
+            . self::LANE_CONFIG_FILE_PREFIX . $lane . '_' . $laneLease->getConfigFileKey() . '.yml';
+        $this->laneConfigPaths[$lane] = $laneConfigPath;
 
         $extensions = GeneratedBehatConfig::buildExtensions(
             $laneLease->getConfigFragment(),
@@ -760,9 +803,94 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         return GeneratedBehatConfig::write(
             $laneConfigPath,
             $importConfigName,
-            'AUTO-GENERATED lane config - overwritten every run. Do not edit by hand.',
+            'AUTO-GENERATED lane config of one run - deleted when the run ends. Do not edit by hand.',
             $extensions
         );
+    }
+
+    /**
+     * Deletes lane config files that a coordinator left behind when it was killed before its close-out.
+     *
+     * WHY: deleteLaneConfigs() runs in the close-out, which a hard-killed coordinator never reaches; without
+     * this, each such run would leave one file per lane in the installation root forever. The glob also catches
+     * the old names behat_scheduled_lane<N>.yml, which nothing writes any more.
+     *
+     * WHY BY AGE: a lane config is written when its run starts and read by every feature of that run, so a
+     * concurrent live run's file may be as old as that run. The caller passes a threshold never shorter than a
+     * run may last (max(resolveLongestRunSeconds(), LANE_CONFIG_STALE_AFTER_SECONDS)). It runs before this run
+     * writes its own files, so those are never touched.
+     *
+     * WHY ONLY NAMES THIS CODE WRITES: the installation root may hold hand-written files with a similar name
+     * (e.g. a debugging copy). Only "<prefix><digits>_<key>.yml" (key alphabet as BrowserLeaseInterface::
+     * getConfigFileKey() promises) and the legacy "<prefix><digits>.yml" are considered; anything else is kept.
+     *
+     * WHY IT NEVER THROWS: housekeeping must not be the reason a run refuses to start. Every deleted file and
+     * every failure is returned as a line, as the sweeps do, for the logger and the run log.
+     *
+     * @param string $workingDir    Installation root (where the lane configs are written)
+     * @param int    $maxAgeSeconds Files untouched for longer than this are deleted
+     * @return array<int,array{sweep:string,line:string}>
+     */
+    private function deleteStaleLaneConfigs(string $workingDir, int $maxAgeSeconds): array
+    {
+        $entries = [];
+        try {
+            $now = time();
+            $ownName = '/^' . preg_quote(self::LANE_CONFIG_FILE_PREFIX, '/') . '\\d+(?:_[A-Za-z0-9_-]+)?\\.yml$/D';
+            foreach (glob($workingDir . DIRECTORY_SEPARATOR . self::LANE_CONFIG_FILE_PREFIX . '*.yml') ?: [] as $file) {
+                if (preg_match($ownName, basename($file)) !== 1) {
+                    continue;
+                }
+                $mtime = @filemtime($file);
+                if (! is_file($file) || $mtime === false || ($now - $mtime) <= $maxAgeSeconds) {
+                    continue;
+                }
+                $line = @unlink($file) || ! is_file($file)
+                    ? 'Removed abandoned lane config ' . $file
+                    : 'WARNING: could not remove abandoned lane config ' . $file;
+                $entries[] = ['sweep' => self::SWEEP_LANE_CONFIGS, 'line' => $line];
+            }
+        } catch (\Throwable $e) {
+            // Documented boundary (see docblock): reported like a sweep failure, never thrown.
+            $entries[] = ['sweep' => self::SWEEP_LANE_CONFIGS, 'line' => 'WARNING: lane config sweep failed: ' . $e->getMessage()];
+            try {
+                $this->getWorkbench()->getLogger()->logException($e);
+            } catch (\Throwable $ignored) {
+                // The logger's database may be what is broken; the returned line still reaches the run log.
+            }
+        }
+        return $entries;
+    }
+
+    /**
+     * Deletes the lane config files this run wrote - part of the close-out, after the lane set is closed.
+     *
+     * WHY: each run's lane configs have unique names (see writeLaneConfig()), so nothing overwrites them any
+     * more; without deleting them every run would leave one file per lane in the installation root.
+     *
+     * WHY IT NEVER THROWS: it runs in runCoordinator()'s finally, where a throw would mask the run's real
+     * outcome. A file that cannot be deleted is reported (logger guarded) and left; a later run never reads it,
+     * because its own lane configs carry its own locked ports.
+     */
+    private function deleteLaneConfigs(): void
+    {
+        $leftOver = [];
+        foreach ($this->laneConfigPaths as $path) {
+            if (is_file($path) && ! @unlink($path) && is_file($path)) {
+                $leftOver[] = $path;
+            }
+        }
+        $this->laneConfigPaths = [];
+        if ($leftOver === []) {
+            return;
+        }
+        try {
+            $this->getWorkbench()->getLogger()->warning(
+                'BDT parallel cleanup: could not delete lane config file(s) ' . implode(', ', $leftOver)
+            );
+        } catch (\Throwable $ignored) {
+            // Documented boundary (see docblock): the logger's database may be what is broken.
+        }
     }
 
     /**
@@ -1609,6 +1737,22 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
     }
 
     /**
+     * Returns the longest a run may own lane resources: the granted lifetime plus RUN_START_MARGIN_SECONDS,
+     * rounded up - or NULL when the lifetime is unknown.
+     *
+     * WHY ONE METHOD FOR BOTH SWEEPS: the identity sweep (findActiveRunUids()) judges a run dead past this age,
+     * and the lane set's age sweep must not judge a profile abandoned before it. Two formulas could drift so
+     * that the age sweep reaps the browser of a run the identity sweep still considers alive.
+     */
+    private function resolveLongestRunSeconds(): ?int
+    {
+        if ($this->maxRuntimeSeconds === null) {
+            return null;
+        }
+        return (int) ceil($this->maxRuntimeSeconds + self::RUN_START_MARGIN_SECONDS);
+    }
+
+    /**
      * Returns the UIDs of coordinator runs that may still legitimately own lane browser resources, so the
      * lane set's identity sweep (BrowserLaneSetInterface::sweepLeftovers()) can reclaim every OTHER unfinished
      * run's leftovers without ever touching a live one.
@@ -1644,7 +1788,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // Unknown lifetime: nothing bounds an unfinished run, so nothing can be proven dead. Skip the
         // identity sweep and leave reclamation to the age-based (mtime) sweep. WHY NOT A FALLBACK AGE:
         // any age we invented here would be the guessed constant this whole change exists to delete.
-        if ($this->maxRuntimeSeconds === null) {
+        if ($this->resolveLongestRunSeconds() === null) {
             return null;
         }
 
@@ -1674,7 +1818,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
             // The instant before which an unfinished run is provably dead: it has outlived the lifetime
             // every run is granted, plus the setup-gap margin. Anything at or after it is still within its
             // lifetime and stays active.
-            $deadBeforeSeconds = (int) ceil($this->maxRuntimeSeconds + self::RUN_START_MARGIN_SECONDS);
+            $deadBeforeSeconds = $this->resolveLongestRunSeconds();
             $activeSince = (new \DateTime())->sub(new \DateInterval('PT' . $deadBeforeSeconds . 'S'));
 
             $uids = [$currentRunUid];

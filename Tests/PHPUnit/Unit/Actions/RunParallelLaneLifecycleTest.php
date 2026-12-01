@@ -6,14 +6,19 @@ use axenox\BDT\Actions\RunParallel;
 use axenox\BDT\Behat\BrowserManagers\BrowserConfigFragment;
 use axenox\BDT\Behat\BrowserManagers\BrowserLaneLeaseInterface;
 use axenox\BDT\Behat\BrowserManagers\BrowserLaneSetInterface;
+use axenox\BDT\Behat\BrowserManagers\LocalChromeManager;
+use axenox\BDT\Behat\BrowserManagers\ProcessHosts\ProcessHostFactory;
 use axenox\BDT\Behat\Common\RunLifecycle;
+use axenox\BDT\Tests\PHPUnit\Unit\BrowserManagers\RecordingProcessHost;
 use exface\Core\CommonLogic\AbstractAction;
+use exface\Core\CommonLogic\UxonObject;
 use exface\Core\CommonLogic\Workbench;
 use exface\Core\Exceptions\RuntimeException;
 use exface\Core\Interfaces\Log\LoggerInterface;
 use exface\Core\Interfaces\WorkbenchInterface;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Process\Process;
+use Symfony\Component\Yaml\Yaml;
 
 /**
  * Pins how RunParallel drives its lanes through the lane set, which holds every browser resource of the lanes.
@@ -29,6 +34,8 @@ use Symfony\Component\Process\Process;
  */
 class RunParallelLaneLifecycleTest extends TestCase
 {
+    private const FORMATTER = 'axenox\\BDT\\Behat\\DatabaseFormatter\\DatabaseFormatterExtension';
+
     private string $root;
 
     protected function setUp(): void
@@ -117,6 +124,107 @@ class RunParallelLaneLifecycleTest extends TestCase
         $this->assertSame(['reset (worker running: false)', 'logger'], $events);
         $this->assertFalse(is_resource($laneLog), 'The lane log must be closed');
     }
+
+    /**
+     * Two runs at the same time each write a config for their lane 1: the files differ (each carries its lane's
+     * locked port), so neither run can read the other's run_uid or port. The close-out deletes exactly this
+     * run's files.
+     *
+     * The lane sets are real ones of a local manager on a private band below a throwaway installation root;
+     * the recording process host keeps the test away from the machine's processes.
+     */
+    public function testConcurrentRunsWriteDifferentLaneConfigsAndTheCloseOutDeletesThem(): void
+    {
+        $workbench = $this->createStub(WorkbenchInterface::class);
+        $workbench->method('getInstallationPath')->willReturn($this->root);
+        $manager = new LocalChromeManager($workbench, 'local-chrome');
+        $manager->importUxonObject(new UxonObject(['executable' => 'chrome.exe', 'port_band_scheduled' => '59110-59119']));
+        (new \ReflectionProperty(LocalChromeManager::class, 'chromeProfileProcessHost'))
+            ->setValue($manager, new RecordingProcessHost(ProcessHostFactory::createForCurrentOs()));
+        $behatConfig = $this->root . DIRECTORY_SEPARATOR . 'behat.yml';
+        $write = new \ReflectionMethod(RunParallel::class, 'writeLaneConfig');
+        $runs = [];
+        $sets = [];
+        try {
+            foreach (['0xrun_a', '0xrun_b'] as $runUid) {
+                $action = (new \ReflectionClass(RunParallel::class))->newInstanceWithoutConstructor();
+                $sets[] = $set = $manager->openLaneSet($this->root, $behatConfig, $runUid);
+                $lease = $set->reserveLane(1);
+                $path = $write->invoke($action, $this->root, 1, $runUid, $lease);
+                $runs[] = [$action, $path, $lease];
+            }
+
+            [[$actionA, $pathA, $leaseA], [, $pathB]] = $runs;
+            $this->assertNotSame($pathA, $pathB);
+            $this->assertSame('behat_scheduled_lane1_' . $leaseA->getConfigFileKey() . '.yml', basename($pathA));
+            $this->assertFileExists($pathA);
+            $this->assertFileExists($pathB);
+            $this->assertSame('0xrun_a', Yaml::parseFile($pathA)['default']['extensions'][self::FORMATTER]['run_uid']);
+
+            (new \ReflectionMethod(RunParallel::class, 'deleteLaneConfigs'))->invoke($actionA);
+
+            $this->assertFileDoesNotExist($pathA);
+            $this->assertFileExists($pathB, 'Another run\'s lane config is not this run\'s to delete');
+        } finally {
+            foreach ($sets as $set) {
+                $set->close();
+            }
+        }
+    }
+
+    /**
+     * A coordinator killed before its close-out leaves its lane configs behind. At the next start, files older
+     * than the threshold are deleted - also the old names without a port - while a young file (a live
+     * concurrent run), other files and hand-written look-alikes are kept. Each deletion is a sweep line for
+     * the logger and run log.
+     */
+    public function testStaleLaneConfigsOfKilledRunsAreDeletedAtStartAndYoungOnesKept(): void
+    {
+        $old = $this->root . DIRECTORY_SEPARATOR . 'behat_scheduled_lane1_59251.yml';
+        $oldName = $this->root . DIRECTORY_SEPARATOR . 'behat_scheduled_lane2.yml';
+        $young = $this->root . DIRECTORY_SEPARATOR . 'behat_scheduled_lane1_59252.yml';
+        $other = $this->root . DIRECTORY_SEPARATOR . 'behat.yml';
+        $handWritten = $this->root . DIRECTORY_SEPARATOR . 'behat_scheduled_lane_debug.yml';
+        foreach ([$old, $oldName, $young, $other, $handWritten] as $file) {
+            file_put_contents($file, "default: ~\n");
+        }
+        foreach ([$old, $oldName, $other, $handWritten] as $file) {
+            touch($file, time() - 7200);
+        }
+        touch($young, time() - 60);
+        $action = (new \ReflectionClass(RunParallel::class))->newInstanceWithoutConstructor();
+
+        $entries = (new \ReflectionMethod(RunParallel::class, 'deleteStaleLaneConfigs'))->invoke($action, $this->root, 3600);
+
+        $this->assertFileDoesNotExist($old);
+        $this->assertFileDoesNotExist($oldName);
+        $this->assertFileExists($young, 'A concurrent run may still read it');
+        $this->assertFileExists($other);
+        $this->assertFileExists($handWritten, 'Not a name this code writes');
+        $this->assertEqualsCanonicalizing([
+            ['sweep' => 'BDT lane config sweep', 'line' => 'Removed abandoned lane config ' . $old],
+            ['sweep' => 'BDT lane config sweep', 'line' => 'Removed abandoned lane config ' . $oldName]
+        ], $entries);
+    }
+
+    /**
+     * The longest a run may own resources is its granted lifetime plus the start margin - the age below which
+     * the lane set's age sweep must not reap, and past which the identity sweep judges a run dead. Unknown
+     * lifetime: NULL, and the lane set keeps its own minimum.
+     */
+    public function testTheLongestRunIsTheLifetimePlusTheStartMargin(): void
+    {
+        $action = (new \ReflectionClass(RunParallel::class))->newInstanceWithoutConstructor();
+        $lifetime = new \ReflectionProperty(RunParallel::class, 'maxRuntimeSeconds');
+        $resolve = new \ReflectionMethod(RunParallel::class, 'resolveLongestRunSeconds');
+        $margin = (new \ReflectionClassConstant(RunParallel::class, 'RUN_START_MARGIN_SECONDS'))->getValue();
+
+        $lifetime->setValue($action, 18000.5);
+        $this->assertSame((int) ceil(18000.5 + $margin), $resolve->invoke($action));
+
+        $lifetime->setValue($action, null);
+        $this->assertNull($resolve->invoke($action));
+    }
 }
 
 /**
@@ -143,7 +251,7 @@ class RecordingLaneSet implements BrowserLaneSetInterface
         return 'recording lanes';
     }
 
-    public function sweepLeftovers(?array $activeRunUids): array
+    public function sweepLeftovers(?array $activeRunUids, ?int $longestRunSeconds = null): array
     {
         return [];
     }

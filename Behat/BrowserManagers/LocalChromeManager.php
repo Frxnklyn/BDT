@@ -49,11 +49,12 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     use PortProbingTrait;
 
     /**
-     * Profiles untouched for longer than this are abandoned and reclaimed by the age-based startup sweep.
+     * Profiles untouched for longer than this are abandoned and reclaimed by the lane set's age-based sweep.
      *
-     * WHY ONE CONSTANT FOR BOTH SWEEPS: RunTest's reserveSession() and RunParallel's lane set sweep the same
-     * chrome_profiles root; two thresholds would let one sweep reap what the other still considers fresh. It
-     * must comfortably exceed the longest expected run duration (see reapStaleChromeProfiles()).
+     * WHY A MINIMUM AND NOT THE THRESHOLD ITSELF: a profile of a live run must never look abandoned, so the
+     * lane set uses at least the longest a run may last (see BrowserLaneSetInterface::sweepLeftovers()); this
+     * value covers runs whose lifetime is unknown. Interactive profiles are not judged by age at all - RunTest
+     * reclaims one only when its port lock proves the owner gone (see reserveSession()).
      */
     public const STALE_PROFILE_MAX_AGE_SECONDS = 6 * 3600;
 
@@ -69,10 +70,6 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     // Per-project bdt_parallel.yml key for the interactive band. Lives NEXT TO the scheduled
     // "port_band" key in the same override file; either may be present independently.
     private const OVERRIDE_KEY_INTERACTIVE = 'port_band_interactive';
-
-    // Log label and settle pause of the reap when an interactive session is released.
-    private const INTERACTIVE_CLEANUP_LOG_LABEL = 'BDT interactive cleanup';
-    private const INTERACTIVE_CLEANUP_SETTLE_MICROSECONDS = 1_000_000;
 
     private ?int $pid = null;
     private ?int $port = null;
@@ -260,7 +257,7 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
         $existingPid = $this->findPidByPort($port);
         if ($existingPid !== null) {
             $commandLine = $this->getProcessCommandLine($existingPid);
-            if ($commandLine !== null && $this->isOwnLeftover($commandLine, $userDataDir)) {
+            if ($commandLine !== null && $this->createLeftoverReclaimer(dirname($userDataDir))->isOwnLeftover($commandLine)) {
                 $this->getLogbook()->addLine("Found OUR leftover process PID {$existingPid} (command line matches our user_data_dir) — stopping it before launching a new instance");
                 $this->pid = $existingPid;
                 $this->stop();
@@ -474,11 +471,15 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * a launch failure after config, log and child process existed. It is the same check RunParallel runs before
      * its run row (validateForLanes()), so both actions refuse the same configurations with the same message.
      *
-     * WHY THE AGE SWEEP RUNS HERE: a hard-killed RunTest (the release never ran) leaves its Chrome and its
-     * interactive<port> dir behind, and the only other sweep that reclaims those is RunParallel's - which
-     * installations without scheduled runs never execute. It is the age-based sweep only: the identity sweep
-     * needs the run data source, which a browser manager must not read. It runs before the port is reserved,
-     * so it can never touch this session's own fresh profile.
+     * WHY THE INTERACTIVE LEFTOVERS ARE RECLAIMED HERE: a hard-killed RunTest never releases its lease, so its
+     * browser and its interactive<port> dir stay behind; installations that never run RunParallel have no other
+     * sweep. Only provably dead sessions of THIS installation are touched
+     * (LocalChromeLeftoverReclaimer::reclaimDeadInteractiveProfiles()), and it runs before this session's own
+     * port is reserved.
+     *
+     * WHY THE PORT SCAN MAY RECLAIM A BOUND PORT: a dead session's browser may still listen on its port, which
+     * would otherwise push every later RunTest to the next port for hours
+     * (LocalChromeLeftoverReclaimer::reclaimOwnLeftoverOnPort()).
      *
      * {@inheritDoc}
      * @see BrowserManagerInterface::reserveSession()
@@ -486,10 +487,9 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     public function reserveSession(string $workingDir, string $behatConfigPath): BrowserLeaseInterface
     {
         $this->assertExecutableIsFile($workingDir);
+        $reclaimer = $this->createLeftoverReclaimer(BdtPaths::absolute($workingDir, BdtPaths::FOLDER_CHROME_PROFILES));
+        $reclaimer->reclaimDeadInteractiveProfiles();
         $logger = $this->getWorkbench()->getLogger();
-        foreach ($this->reapStaleChromeProfiles(BdtPaths::absolute($workingDir, BdtPaths::FOLDER_CHROME_PROFILES), self::STALE_PROFILE_MAX_AGE_SECONDS) as $line) {
-            $logger->info('BDT stale profile sweep: ' . $line);
-        }
 
         [$portStart, $portEnd] = $this->resolvePortBand(
             $behatConfigPath,
@@ -497,7 +497,7 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
             $this->getPortBandInteractive(),
             BrowserManagerFactory::describeSetting($this->getBrowserName(), 'port_band_interactive')
         );
-        $reservation = $this->reserveFreePort($portStart, $portEnd);
+        $reservation = $this->reserveFreePort($portStart, $portEnd, [], $reclaimer->reclaimOwnLeftoverOnPort(...));
         $port = $reservation['port'];
         try {
             // ensure() creates the dir or throws; the name comes from the same method the release step uses.
@@ -517,8 +517,8 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
             [
                 'reap profile dir' => fn() => $this->reapProfileDirQuietly(
                     $profileDirAbsolute,
-                    self::INTERACTIVE_CLEANUP_LOG_LABEL,
-                    self::INTERACTIVE_CLEANUP_SETTLE_MICROSECONDS
+                    LocalChromeLeftoverReclaimer::INTERACTIVE_CLEANUP_LOG_LABEL,
+                    LocalChromeLeftoverReclaimer::INTERACTIVE_CLEANUP_SETTLE_MICROSECONDS
                 ),
                 'release port lock' => fn() => $this->releaseReservation($reservation)
             ],
@@ -548,6 +548,9 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * WHY IT DOES NOT RESOLVE THE BAND: the set resolves it on first use (see LocalChromeLaneSet::$portBand),
      * so opening the set reads no file and cannot fail on a malformed bdt_parallel.yml before the sweeps ran.
      *
+     * WHY THE SET GETS THE MANAGER'S RECLAIMER: a lane port is reclaimed by exactly the rule the interactive
+     * session uses (LocalChromeLeftoverReclaimer); a second copy in the set could drift from it.
+     *
      * {@inheritDoc}
      * @see SupportsParallelLanesInterface::openLaneSet()
      */
@@ -563,8 +566,22 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
             BrowserManagerFactory::describeSetting($this->getBrowserName(), 'port_band_scheduled'),
             $this->getExecutable(),
             $this->describeBrowserMode(),
-            fn(int $port, string $userDataDirRelative): BrowserConfigFragment => $this->buildConfigFragment($port, $userDataDirRelative)
+            fn(int $port, string $userDataDirRelative): BrowserConfigFragment => $this->buildConfigFragment($port, $userDataDirRelative),
+            $this->createLeftoverReclaimer(BdtPaths::absolute($workingDir, BdtPaths::FOLDER_CHROME_PROFILES))
         );
+    }
+
+    /**
+     * Creates the leftover reclaimer for one profiles root, with this manager's process host and executable.
+     *
+     * WHY ONE FACTORY: reserveSession(), openLaneSet() and doStart() must judge ownership and reclaim with the
+     * same process host and browser image; building the reclaimer in three places could let them differ.
+     *
+     * @param string $profilesRoot Absolute chrome_profiles root of this installation
+     */
+    private function createLeftoverReclaimer(string $profilesRoot): LocalChromeLeftoverReclaimer
+    {
+        return new LocalChromeLeftoverReclaimer($this->getWorkbench(), $this->getProcessHost(), $profilesRoot, $this->getExecutable());
     }
 
     /**
@@ -643,12 +660,12 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * Returns the name of the interactive session's profile dir: "interactive<port>".
      *
      * WHY SEPARATE FROM interactiveProfileDirRelative(): reserveSession() creates the dir through
-     * BdtPaths::ensure(), which takes the segments rather than a finished path. It used to spell the name a
-     * second time for that call - exactly the create/delete pair that must never drift.
+     * BdtPaths::ensure(), which takes the segments rather than a finished path. Both reading this one method
+     * keeps the created and the deleted dir the same - a create/delete pair that must never drift.
      */
     private function interactiveProfileDirName(int $port): string
     {
-        return 'interactive' . $port;
+        return LocalChromeLeftoverReclaimer::INTERACTIVE_PROFILE_DIR_PREFIX . $port;
     }
 
     /**
@@ -852,22 +869,6 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
         }
         $this->getLogbook()->addLine("getProcessCommandLine({$pid}): {$commandLine}");
         return $commandLine;
-    }
-
-    /**
-     * Treats any profile below the BDT profiles root as ours because deployments change its absolute path.
-     */
-    private function isOwnLeftover(string $commandLine, string $userDataDirAbsolute): bool
-    {
-        $foreignDir = $this->extractUserDataDir($commandLine);
-        if ($foreignDir === null) {
-            return false;
-        }
-        $marker = $this->profilesRootMarker(dirname($userDataDirAbsolute));
-        if ($marker === null) {
-            return false;
-        }
-        return str_contains($this->normalizeProcessPath($foreignDir), $marker);
     }
 
     /**

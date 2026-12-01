@@ -98,6 +98,7 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
      * @param string|null          $executable         Configured browser executable (decides the image to enumerate)
      * @param string               $browserDescription Browser part of describe(), e.g. "local Chrome, headless"
      * @param \Closure             $fragmentBuilder    fn(int $port, string $userDataDirRelative): BrowserConfigFragment
+     * @param LocalChromeLeftoverReclaimer $reclaimer The manager's reclaimer: frees a locked port a dead run of this installation still holds
      */
     public function __construct(
         private WorkbenchInterface $workbench,
@@ -109,7 +110,8 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
         private string $fallbackBandSource,
         private ?string $executable,
         private string $browserDescription,
-        private \Closure $fragmentBuilder
+        private \Closure $fragmentBuilder,
+        private LocalChromeLeftoverReclaimer $reclaimer
     ) {
         $this->chromeProfileProcessHost = $processHost;
     }
@@ -162,10 +164,15 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
      * WHY THE IDENTITY SWEEP NEEDS THE LIST: without the set of active runs nothing can be proven dead, so a
      * NULL list skips it entirely.
      *
+     * WHY THE AGE THRESHOLD DEPENDS ON THE LONGEST RUN: a profile is "abandoned" only when no live run can still
+     * own it. A fixed threshold shorter than a run's granted lifetime would let this sweep reap the browser of
+     * a concurrent run that is simply long - so the threshold is the larger of STALE_PROFILE_MAX_AGE_SECONDS and
+     * the caller's longest possible run. Unknown (NULL) means the fixed minimum.
+     *
      * {@inheritDoc}
      * @see BrowserLaneSetInterface::sweepLeftovers()
      */
-    public function sweepLeftovers(?array $activeRunUids): array
+    public function sweepLeftovers(?array $activeRunUids, ?int $longestRunSeconds = null): array
     {
         $entries = [];
         if ($activeRunUids !== null) {
@@ -173,7 +180,7 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
                 $entries[] = ['sweep' => self::SWEEP_INACTIVE_RUNS, 'line' => $line];
             }
         }
-        foreach ($this->reapStaleChromeProfiles($this->chromeProfilesRoot(), LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS) as $line) {
+        foreach ($this->reapStaleChromeProfiles($this->chromeProfilesRoot(), max(LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS, $longestRunSeconds ?? 0)) as $line) {
             $entries[] = ['sweep' => self::SWEEP_STALE_PROFILES, 'line' => $line];
         }
         return $entries;
@@ -204,6 +211,11 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
      * from other runs for the rest of the fleet's lifetime. The port stays in $heldPorts so this set does not
      * immediately reuse it.
      *
+     * WHY A BOUND PORT MAY STILL BE TAKEN: the lock was won, so its previous owner is gone; if a browser of a
+     * dead BDT run still listens on it, the manager's reclaim kills it (see
+     * LocalChromeLeftoverReclaimer::reclaimOwnLeftoverOnPort()) instead of losing the port for hours; a live
+     * browser of another installation is never touched.
+     *
      * WHY THE LEASE RELEASE REAPS BEFORE IT UNLOCKS: as for the interactive session - a released port must not
      * be reclaimed by another run while our Chrome may still be bound to it.
      *
@@ -219,7 +231,7 @@ final class LocalChromeLaneSet implements BrowserLaneSetInterface
             throw new RuntimeException('Lane ' . $lane . ' of run ' . $this->runUid . ' is already reserved.');
         }
         [$portStart, $portEnd] = $this->resolvePortBandOnce();
-        $reservation = $this->reserveFreePort($portStart, $portEnd, $this->heldPorts);
+        $reservation = $this->reserveFreePort($portStart, $portEnd, $this->heldPorts, $this->reclaimer->reclaimOwnLeftoverOnPort(...));
         $port = $reservation['port'];
         // Recorded BEFORE anything else can throw, so no reservation can ever be won and then leaked without a
         // release.

@@ -52,7 +52,7 @@ directly under the same run UID.
                             |         |         |
               lane 1        |  lane 2 |  lane 3 |  lane 4        (durable slots = lane leases
         port 9301           |  9302   |  9303   |  9304           of the browser manager's lane set)
-        behat_scheduled_lane1.yml     ...
+        behat_scheduled_lane1_9301.yml ...
                             |         |         |
                         +---v---+ +---v---+ +---v---+
                         |behat  | |behat  | |behat  |   <- one worker = ONE feature file
@@ -184,7 +184,7 @@ launches still ends up in the database.
 
 First `openLaneSet($cwd, $behatConfig, $runUid)` opens the run's lane set (inside the `try`, so every later
 throw becomes a coordinator error with the run UID). Then `findActiveRunUids()` (DB, stays in RunParallel)
-and `BrowserLaneSetInterface::sweepLeftovers($activeRunUids)`, which runs two sweeps, both needed:
+and `BrowserLaneSetInterface::sweepLeftovers($activeRunUids, $longestRunSeconds)`, which runs two sweeps, both needed:
 
 * **Identity-based** (only when `findActiveRunUids()` returned a list): profile directories are named
   `<run_uid>_laneN`. An unfinished run whose
@@ -192,9 +192,20 @@ and `BrowserLaneSetInterface::sweepLeftovers($activeRunUids)`, which runs two sw
   killed by the launcher, so it can no longer own a live browser and its directory is reclaimed
   immediately. When the coordinator lifetime is **unknown** (the launcher env var is absent), this sweep
   is skipped entirely — nothing can be proven dead. See §7b.
-* **Age-based (6 h, always; `LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS`):** for everything that
-  cannot be attributed (interactive profiles, half-deleted leftovers). RunTest's `reserveSession()` runs
-  the same age sweep with the same constant.
+* **Age-based (always):** for everything that cannot be attributed (interactive profiles, half-deleted
+  leftovers). The threshold is the larger of `LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS` (6 h) and
+  the longest a run may last - `RunParallel::resolveLongestRunSeconds()`, the granted lifetime plus
+  `RUN_START_MARGIN_SECONDS`, the same value the identity sweep judges by. A long concurrent run therefore
+  never has its profile reaped as "abandoned". Unknown lifetime: 6 h.
+
+Next to the two sweeps, `RunParallel::deleteStaleLaneConfigs()` deletes the lane configs this code writes -
+`behat_scheduled_lane<N>_<key>.yml` and the legacy `behat_scheduled_lane<N>.yml`, nothing else - in the
+installation root once they are older than `max(resolveLongestRunSeconds(), LANE_CONFIG_STALE_AFTER_SECONDS)`
+(6 h when the lifetime is unknown; never shorter than a live concurrent run may last), so lane configs of a
+killed coordinator do not accumulate. Its lines are logged as `BDT lane config sweep`.
+
+RunTest does not run either sweep: `reserveSession()` reaps an `interactive<port>` dir only when it can take
+that port's lock at that moment (see the RunTest table below); lane dirs are never touched by RunTest.
 
 Each returned entry names its sweep; RunParallel logs `<sweep>: <line>` (`BDT orphan run sweep` /
 `BDT stale profile sweep`) and adds the bare line to the run log's "Run summary".
@@ -246,8 +257,11 @@ For each lane, `BrowserLaneSetInterface::reserveLane($lane)` returns a `BrowserL
    held, even one given back).
 2. Create the profile directory `data/axenox/BDT/chrome_profiles/<run_uid>_lane<N>`.
 
-If step 2 fails, the port is unlocked before `reserveLane()` throws. RunParallel then writes
-`behat_scheduled_lane<N>.yml` next to the base config from the lease's config fragment; if that fails,
+If step 2 fails, the port is unlocked before `reserveLane()` throws. A port whose lock is won but which is
+still bound by a browser of a dead BDT run is reclaimed instead of skipped (?8 "Reclaiming a port from a dead
+owner's browser"). RunParallel then writes `behat_scheduled_lane<N>_<key>.yml` (`<key>` =
+`$laneLease->getConfigFileKey()`, the locked port for a local browser) next to the base config from the
+lease's config fragment, so two concurrent runs never share a lane config; if that fails,
 it calls `$laneLease->release()` at once (reap the lane dir, then unlock its port).
 
 A lane that cannot be set up is simply not opened — the queue redistributes over the lanes that
@@ -328,6 +342,9 @@ In `finally`: `$laneSet->close()` - for `LocalChromeLaneSet` it kills every orph
 `<run_uid>_lane*` dir of this run and removes those dirs (one process snapshot), and **only then** unlocks
 every lane port that is still held. `close()` never throws and is idempotent; the coordinator still guards
 the call, so housekeeping can never propagate an exception or mask the run outcome.
+Then `deleteLaneConfigs()` deletes this run's `behat_scheduled_lane<N>_<key>.yml` files (never throws; a
+file that cannot be deleted is logged). A coordinator killed before this point leaves them; the next run's
+`deleteStaleLaneConfigs()` removes them (Phase 3).
 
 Then, in one sequence, each step announced in the coordinator log *before* it runs:
 
@@ -495,8 +512,8 @@ dirs, the per-feature reap, the startup sweeps and the end-of-run cleanup - belo
 | `SupportsParallelLanesInterface::validateForLanes()` | `LocalChromeManager`, private `assertExecutableIsFile()` - also called by `reserveSession()` |
 | `SupportsParallelLanesInterface::openLaneSet()` | `LocalChromeManager` creates a `LocalChromeLaneSet` with its band, executable, mode text and config fragment builder |
 | `BrowserLaneSetInterface::describe()` | browser mode + scheduled band (key `port_band`, resolved once on first use) |
-| `BrowserLaneSetInterface::sweepLeftovers()` | `reapProfilesOfInactiveRuns()` (only with a list of active runs) + `reapStaleChromeProfiles()` on `chromeProfilesRoot()` |
-| `BrowserLaneSetInterface::reserveLane()` | `reserveFreePort()` with `$heldPorts`, recorded in `$portReservations`; `laneProfileDir()` / `laneProfileSegments()`; `ensureLaneProfileDir()` |
+| `BrowserLaneSetInterface::sweepLeftovers()` | `reapProfilesOfInactiveRuns()` (only with a list of active runs) + `reapStaleChromeProfiles()` on `chromeProfilesRoot()` with max(`STALE_PROFILE_MAX_AGE_SECONDS`, longest run) |
+| `BrowserLaneSetInterface::reserveLane()` | `reserveFreePort()` with `$heldPorts` and `LocalChromeLeftoverReclaimer::reclaimOwnLeftoverOnPort()`, recorded in `$portReservations`; `laneProfileDir()` / `laneProfileSegments()`; `ensureLaneProfileDir()` |
 | `BrowserLaneSetInterface::close()` | `cleanupLaneChromes()`, then `releaseLanePortReservations()`; never throws, idempotent |
 | `BrowserLaneLeaseInterface::prepareForFeature()` | `ensureLaneProfileDir()` |
 | `BrowserLaneLeaseInterface::resetAfterFeature()` | `reapLaneProfile()` (`LANE_REAP_SETTLE_MICROSECONDS`); never throws |
@@ -505,6 +522,45 @@ dirs, the per-feature reap, the startup sweeps and the end-of-run cleanup - belo
 The lane lease class is the generic `BrowserLaneLease`, which wraps a `BrowserSessionLease` (labelled release
 steps) and guarantees that `resetAfterFeature()` never throws. Lock and profile names are a contract between
 runs: the identity sweep of one run must recognize the dirs of another, so they must not change.
+
+### Reclaiming a port from a dead owner's browser
+
+A port lock (`portlocks\port_<n>.lock`) is held by its owner for the whole session: RunTest until its lease
+is released, a lane until its lane set is closed - and both reap their browser before they unlock. So when
+`PortProbingTrait::reserveFreePort()` WINS a port's lock, the previous owner is gone. If the port is
+nevertheless bound, `LocalChromeLeftoverReclaimer::reclaimOwnLeftoverOnPort()` (the scan's callback, shared by
+`LocalChromeManager::reserveSession()` and `LocalChromeLaneSet::reserveLane()`) looks at the listener. Only a
+browser of THIS installation (`isOwnLeftover()` -> `ChromeProfileReaperTrait::isProfileOfThisInstallation()`)
+is the dead owner's orphan: it is killed, the port is awaited (at most 2 s), its profile dir is removed, the
+reclaim is logged (`BDT leftover reclaim: ... PID ... on port ... (profile dir ...)`) and the port is used. No
+PID, an unreadable command line, anything that is not proven ours, or a port that stays bound: the port is
+skipped as before. A port whose lock is held elsewhere is never inspected. All reclaims of one scan share a
+budget of 10 s (`getLeftoverReclaimBudgetSeconds()`); after that, bound ports are skipped.
+
+**The ownership rule** (`isProfileOfThisInstallation()`, the ONLY one - used by the reclaim, by doStart()'s
+leftover check, by `reapChromeProfileDir()` and therefore by every reap and both startup sweeps):
+
+1. the process's profile dir lies in THIS `chrome_profiles` root - same directory by file identity
+   (`stat()` dev + ino, following junctions; normalized `realpath()` only where no inode is reported), so a
+   browser started through an older release path into the same shared data folder is ours;
+2. or its name is a lane dir name (`<run_uid>_lane<N>`, globally unique) and a dir of that name exists in
+   THIS root;
+3. anything else is NOT ours.
+
+Why not the name: every installation on a server ships the same port bands and names its interactive
+profiles `interactive<port>`, and each has its own lock folder. A lock we win can belong to a port on which
+another installation's tester is working right now. Known limit: an interactive browser launched from a
+release folder that has since been deleted cannot be resolved and is not reclaimed - preferred to killing a
+foreign live browser.
+
+**What the reclaim relies on:** every LIVE BDT browser of this installation is owned by a RunTest session or
+a lane that holds its port lock. A Chrome started by hand with a profile dir from this installation's
+`chrome_profiles` folder holds no lock, so it looks exactly like a dead run's leftover and may be killed.
+Do not debug with BDT profile dirs - give a hand-started Chrome a profile dir outside
+`data\axenox\BDT\chrome_profiles`.
+
+> Installations on one server should still use disjoint port bands: a live browser of another installation
+> is never killed, so it keeps its port and our runs move to the next one.
 
 ### Chrome ports
 
@@ -582,7 +638,7 @@ manager built by `BrowserManagerFactory` and works only with the returned `Brows
 
 | Lease method | Local browser (`LocalChromeManager`) | Attached browser (`RemoteChromeManager`) |
 |---|---|---|
-| reserved by `reserveSession()` | executable check (same as `validateForLanes()`), age sweep of `chrome_profiles` (6 h), interactive band (`port_band_interactive`, `bdt_parallel.yml` key `port_band_interactive` wins), a free port locked across processes (`port_<p>.lock`), profile dir `chrome_profiles\interactive<port>` | endpoint lock `chrome_endpoint_<sha256 of normalized endpoint>.lock`, then `start()` (tab snapshot) |
+| reserved by `reserveSession()` | executable check (same as `validateForLanes()`), `LocalChromeLeftoverReclaimer::reclaimDeadInteractiveProfiles()` (reaps an `interactive<port>` dir only while it holds that port's free lock; no age; never a browser of another installation), interactive band (`port_band_interactive`, `bdt_parallel.yml` key `port_band_interactive` wins), a free port locked across processes (`port_<p>.lock`; a port still bound by a dead session's browser is reclaimed), profile dir `chrome_profiles\interactive<port>` | endpoint lock `chrome_endpoint_<sha256 of normalized endpoint>.lock`, then `start()` (tab snapshot) |
 | `getConfigFragment()` | private `buildConfigFragment($port, <profile dir>)` | private `buildConfigFragment()`: api_url, base_url, name, empty config |
 | `getConfigFileKey()` → `behat_interactive_<key>.yml` | `<port>` | `remote_<sha256 of normalized endpoint>` |
 | `describe()` (console + run log) | `Allocated port <p> (band <a>-<b>)` | `Reserved external Chrome at <url>` |
@@ -626,7 +682,7 @@ data/axenox/BDT/Logs/<YYYYMMDD>/<run_uid>/
     lane1_3_OrderEdit.log
     ...
 data/axenox/BDT/chrome_profiles/<run_uid>_lane<N>/     (removed after each feature run)
-<installation root>/behat_scheduled_lane<N>.yml        (overwritten every run)
+<installation root>/behat_scheduled_lane<N>_<port>.yml (one per lane of a run, deleted in the close-out; leftovers of killed runs at the next start)
 ```
 
 * The date folder comes from the **run start**, not from `date()` at write time — a nightly run
@@ -783,6 +839,10 @@ Kept separate from `behat.yml` on purpose: `behat.yml` is *worker* config, the b
 13. **A lane set frees every lane browser before it unlocks any lane port** (`close()`), and a lane lease
     reaps its lane before it unlocks its port (`release()`). Unlocking first lets another run take the
     port and meet our dying browser.
+14. **A won port lock means a dead owner - of THIS installation only.** Hold a port lock for the whole session
+    and reap before unlocking; only then may `LocalChromeLeftoverReclaimer` kill a browser on a port whose lock
+    it won, and only one that `isProfileOfThisInstallation()` proves ours. Never decide ownership by profile
+    name or the `chrome_profiles` marker - another installation uses the same names and ports.
 
 ---
 

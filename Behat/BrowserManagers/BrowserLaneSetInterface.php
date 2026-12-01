@@ -39,10 +39,15 @@ interface BrowserLaneSetInterface
      * WHY THE RESULT NAMES THE SWEEP: the same line goes into the run log as is and into the logger prefixed
      * with the sweep that produced it, so the two sources stay distinguishable in the log.
      *
+     * WHY THE CALLER PASSES THE LONGEST RUN: an age-based reclaim must never judge a live run's resources
+     * abandoned, and only the caller knows how long a run may last (its granted lifetime). The set uses at
+     * least that age; NULL means unknown, and the set falls back to its own minimum.
+     *
      * @param string[]|null $activeRunUids Run UIDs whose lane resources must be left alone (incl. the current run), NULL if unknown
+     * @param int|null      $longestRunSeconds Longest time a run may own its resources, NULL if unknown
      * @return array<int,array{sweep:string,line:string}> One entry per line, in the order the sweeps produced them
      */
-    public function sweepLeftovers(?array $activeRunUids): array;
+    public function sweepLeftovers(?array $activeRunUids, ?int $longestRunSeconds = null): array;
 
     /**
      * Reserves the browser resources of one lane and returns them as a lane lease.

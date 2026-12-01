@@ -5,7 +5,6 @@ use axenox\BDT\Behat\BrowserManagers\BrowserLaneLeaseInterface;
 use axenox\BDT\Behat\BrowserManagers\BrowserLaneSetInterface;
 use axenox\BDT\Behat\BrowserManagers\LocalChromeManager;
 use axenox\BDT\Behat\BrowserManagers\ProcessHosts\ProcessHostFactory;
-use axenox\BDT\Behat\BrowserManagers\ProcessHosts\ProcessHostInterface;
 use axenox\BDT\Behat\Common\BdtPaths;
 use axenox\BDT\Behat\Common\LaneNaming;
 use exface\Core\CommonLogic\UxonObject;
@@ -56,6 +55,7 @@ class LocalChromeLaneSetTest extends TestCase
         foreach ($this->sets as $set) {
             $set->close();
         }
+        $this->processHost?->closeAll();
         if (! is_dir($this->root)) {
             return;
         }
@@ -134,7 +134,7 @@ class LocalChromeLaneSetTest extends TestCase
 
     /**
      * Two lanes get two different ports of the configured scheduled band, both locked, each with its own
-     * <run_uid>_lane<N> profile dir - and the fragment, file key and description RunParallel used before.
+     * <run_uid>_lane<N> profile dir - with the local fragment, the port as file key and the port as description.
      */
     public function testTwoLanesGetDifferentPortsInTheBandBothLockedWithTheirOwnProfileDirs(): void
     {
@@ -291,98 +291,128 @@ class LocalChromeLaneSetTest extends TestCase
         mkdir($abandoned);
         touch($abandoned, time() - LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS - 60);
 
-        $withoutList = $set->sweepLeftovers(null);
+        $withoutList = $set->sweepLeftovers(null, null);
 
         $this->assertSame([['sweep' => 'BDT stale profile sweep', 'line' => 'Removed abandoned profile dir ' . $abandoned]], $withoutList);
         $this->assertDirectoryExists($deadRunDir);
 
-        $withList = $set->sweepLeftovers([$this->runUid, '0xlive']);
+        $withList = $set->sweepLeftovers([$this->runUid, '0xlive'], null);
 
         $this->assertSame([['sweep' => 'BDT orphan run sweep', 'line' => 'Removed profile dir of inactive run: ' . $deadRunDir]], $withList);
         $this->assertDirectoryDoesNotExist($deadRunDir);
         $this->assertDirectoryExists($liveRunDir);
     }
-}
 
-/**
- * Process host that reports a scripted process list and records kills and dir removals - each with whether
- * the probed port locks were held at that moment - instead of touching the processes of the machine.
- *
- * WHY THE REAL HOST BEHIND IT: path normalization and dir removal must behave as in production, or the
- * identity match and the removal would be tested against a fake.
- */
-class RecordingProcessHost implements ProcessHostInterface
-{
-    /** @var array<int,string> PID => command line reported by listCommandLines() */
-    public array $processes = [];
-
-    /** Thrown by listCommandLines() when set */
-    public ?\Throwable $listFailure = null;
-
-    /** fn(): bool - TRUE when every port lock under test is held; recorded with each event */
-    public ?\Closure $lockProbe = null;
-
-    /** @var array<int,array{0:string,1:string,2:?bool}> [kind, PID or dir name, locks held] */
-    public array $events = [];
-
-    public int $listCalls = 0;
-
-    public function __construct(private ProcessHostInterface $real)
+    /**
+     * The age sweep never treats a profile as abandoned before the longest a run may last: a dir older than the
+     * fixed minimum but younger than the longest run is kept; once older than both, it is reaped. Unknown
+     * (NULL) and a shorter longest run fall back to the minimum.
+     */
+    public function testTheAgeSweepWaitsAtLeastAsLongAsTheLongestRun(): void
     {
+        $set = $this->openSet($this->manager());
+        $minimum = LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS;
+        $dir = BdtPaths::ensure($this->root, BdtPaths::FOLDER_CHROME_PROFILES, LaneNaming::laneId('0xlong', 1));
+        touch($dir, time() - $minimum - 3600);
+
+        $this->assertSame([], $set->sweepLeftovers(null, $minimum + 7200), 'A run may still own it');
+        $this->assertDirectoryExists($dir);
+
+        $this->assertSame([['sweep' => 'BDT stale profile sweep', 'line' => 'Removed abandoned profile dir ' . $dir]], $set->sweepLeftovers(null, 60));
+        $this->assertDirectoryDoesNotExist($dir);
+
+        $unknown = BdtPaths::ensure($this->root, BdtPaths::FOLDER_CHROME_PROFILES, LaneNaming::laneId('0xunknown', 1));
+        touch($unknown, time() - $minimum - 60);
+        $set->sweepLeftovers(null, null);
+        $this->assertDirectoryDoesNotExist($unknown);
     }
 
-    public function launchDetached(string $executable, array $arguments): string
+    /**
+     * A browser of a dead BDT run still listens on the first port of the band. Its lock is free (the owner is
+     * gone), so the lane gets THAT port: the orphan is killed while the lock is held, its profile dir removed,
+     * and only then the lane's own dir is created.
+     */
+    public function testAnOwnLeftoverOnAPortWithAFreeLockIsReclaimedAndTheSamePortIsUsed(): void
     {
-        throw new RuntimeException('No browser may be launched in this test');
+        $manager = $this->manager();
+        $leftoverDir = BdtPaths::ensure($this->root, BdtPaths::FOLDER_CHROME_PROFILES, LaneNaming::laneId('0xdead', 1));
+        $this->processHost->listen(self::BAND_START, 4242, 'chrome.exe --remote-debugging-port=' . self::BAND_START
+            . ' --user-data-dir="' . $leftoverDir . '"');
+        $this->processHost->lockProbe = fn(): bool => $this->isLocked(self::BAND_START);
+
+        $lease = $this->openSet($manager)->reserveLane(1);
+
+        $this->assertSame(self::BAND_START, $this->port($lease));
+        $this->assertSame([['kill', '4242', true], ['remove', '0xdead_lane1', true]], $this->processHost->events);
+        $this->assertDirectoryDoesNotExist($leftoverDir);
+        $this->assertDirectoryExists($this->laneDir(1));
     }
 
-    public function getLastCommandExitCode(): ?int
+    /**
+     * A process whose profile is not a BDT one is never killed: the port is skipped, as a bound port always was.
+     */
+    public function testAForeignProcessOnAPortIsSkipped(): void
     {
-        return null;
+        $manager = $this->manager();
+        $this->processHost->listen(self::BAND_START, 4243, 'chrome.exe --user-data-dir="C:\\Users\\someone\\AppData\\Local\\Google\\Chrome\\User Data"');
+
+        $lease = $this->openSet($manager)->reserveLane(1);
+
+        $this->assertSame(self::BAND_START + 1, $this->port($lease));
+        $this->assertSame([], $this->processHost->events);
     }
 
-    public function getImageNameForExecutable(?string $executable): string
+    /**
+     * A listener whose command line cannot be read is never killed either.
+     */
+    public function testAListenerWithAnUnreadableCommandLineIsSkipped(): void
     {
-        return $this->real->getImageNameForExecutable($executable);
+        $manager = $this->manager();
+        $this->processHost->listen(self::BAND_START, 4244, null);
+
+        $lease = $this->openSet($manager)->reserveLane(1);
+
+        $this->assertSame(self::BAND_START + 1, $this->port($lease));
+        $this->assertSame([], $this->processHost->events);
     }
 
-    public function findPidListeningOn(int $port): ?int
+    /**
+     * A port whose lock another process holds is live by definition: it is not even inspected, although a BDT
+     * browser listens on it.
+     */
+    public function testAPortWhoseLockIsHeldElsewhereIsNeverInspected(): void
     {
-        return null;
-    }
-
-    public function getCommandLine(int $pid): ?string
-    {
-        return $this->processes[$pid] ?? null;
-    }
-
-    public function listCommandLines(string $imageName): ?array
-    {
-        $this->listCalls++;
-        if ($this->listFailure !== null) {
-            throw $this->listFailure;
+        $manager = $this->manager();
+        $liveDir = BdtPaths::ensure($this->root, BdtPaths::FOLDER_CHROME_PROFILES, LaneNaming::laneId('0xlive', 1));
+        $this->processHost->listen(self::BAND_START, 4245, 'chrome.exe --user-data-dir="' . $liveDir . '"');
+        $lockDir = BdtPaths::ensure($this->root, BdtPaths::FOLDER_PORT_LOCKS);
+        $foreignLock = fopen($lockDir . DIRECTORY_SEPARATOR . 'port_' . self::BAND_START . '.lock', 'c');
+        $this->assertTrue(flock($foreignLock, LOCK_EX | LOCK_NB));
+        try {
+            $lease = $this->openSet($manager)->reserveLane(1);
+        } finally {
+            flock($foreignLock, LOCK_UN);
+            fclose($foreignLock);
         }
-        return $this->processes;
+
+        $this->assertSame(self::BAND_START + 1, $this->port($lease));
+        $this->assertNotContains(self::BAND_START, $this->processHost->inspectedPorts);
+        $this->assertSame([], $this->processHost->events);
+        $this->assertDirectoryExists($liveDir);
     }
 
-    public function killTree(int $pid): void
+    /**
+     * Two runs at the same time both have a lane 1: their leases carry different ports and therefore different
+     * config file keys, so their lane configs can never share a file.
+     */
+    public function testLaneOneOfTwoConcurrentRunsGetsDifferentConfigFileKeys(): void
     {
-        $this->events[] = ['kill', (string) $pid, $this->lockProbe === null ? null : ($this->lockProbe)()];
-    }
+        $manager = $this->manager();
+        $first = $this->openSet($manager)->reserveLane(1);
+        $other = $manager->openLaneSet($this->root, $this->behatConfig, '0x' . bin2hex(random_bytes(16)));
+        $this->sets[] = $other;
+        $second = $other->reserveLane(1);
 
-    public function removeDirectoryTree(string $dir): bool
-    {
-        $this->events[] = ['remove', basename($dir), $this->lockProbe === null ? null : ($this->lockProbe)()];
-        return $this->real->removeDirectoryTree($dir);
-    }
-
-    public function normalizePath(string $path): string
-    {
-        return $this->real->normalizePath($path);
-    }
-
-    public function getDirectorySeparator(): string
-    {
-        return $this->real->getDirectorySeparator();
+        $this->assertNotSame($first->getConfigFileKey(), $second->getConfigFileKey());
     }
 }

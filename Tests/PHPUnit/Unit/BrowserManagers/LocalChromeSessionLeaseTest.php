@@ -3,6 +3,7 @@ namespace axenox\BDT\Tests\PHPUnit\Unit\BrowserManagers;
 
 use axenox\BDT\Behat\BrowserManagers\BrowserLeaseInterface;
 use axenox\BDT\Behat\BrowserManagers\LocalChromeManager;
+use axenox\BDT\Behat\BrowserManagers\ProcessHosts\ProcessHostFactory;
 use axenox\BDT\Behat\Common\BdtPaths;
 use exface\Core\Exceptions\RuntimeException;
 use exface\Core\Interfaces\WorkbenchInterface;
@@ -29,6 +30,7 @@ class LocalChromeSessionLeaseTest extends TestCase
     private string $behatConfig;
     private string $executable;
     private int $port;
+    private ?RecordingProcessHost $host = null;
 
     /** @var BrowserLeaseInterface[] Leases released in tearDown, so no lock handle outlives a test */
     private array $leases = [];
@@ -62,6 +64,7 @@ class LocalChromeSessionLeaseTest extends TestCase
                 // Test cleanup only; the assertions already ran.
             }
         }
+        $this->host?->closeAll();
         foreach (new \RecursiveIteratorIterator(
             new \RecursiveDirectoryIterator($this->root, \FilesystemIterator::SKIP_DOTS),
             \RecursiveIteratorIterator::CHILD_FIRST
@@ -73,6 +76,9 @@ class LocalChromeSessionLeaseTest extends TestCase
 
     private function manager(): RecordingLocalChromeManager
     {
+        if ($this->host === null) {
+            $this->host = new RecordingProcessHost(ProcessHostFactory::createForCurrentOs());
+        }
         $workbench = $this->createStub(WorkbenchInterface::class);
         $workbench->method('getInstallationPath')->willReturn($this->root);
         $manager = new RecordingLocalChromeManager($workbench, 'local-chrome');
@@ -81,6 +87,8 @@ class LocalChromeSessionLeaseTest extends TestCase
         $manager->setExecutable($this->executable);
         $manager->portLockPath = BdtPaths::absolute($this->root, BdtPaths::FOLDER_PORT_LOCKS)
             . DIRECTORY_SEPARATOR . 'port_' . $this->port . '.lock';
+        // No process of the machine running the test is ever enumerated or killed (see RecordingProcessHost).
+        (new \ReflectionProperty(LocalChromeManager::class, 'chromeProfileProcessHost'))->setValue($manager, $this->host);
         return $manager;
     }
 
@@ -176,29 +184,78 @@ class LocalChromeSessionLeaseTest extends TestCase
     }
 
     /**
-     * Before reserving, the session reclaims profiles abandoned by age (a hard-killed RunTest never released
-     * its interactive<port> dir), and leaves a fresh one alone - it may belong to a tester working right now.
+     * A RunTest killed hard leaves its browser listening on its port. The next RunTest kills it while holding
+     * that port's free lock, removes its profile dir and gets THE SAME port instead of moving on to the next one.
      */
-    public function testReserveSessionReclaimsAbandonedProfilesByAgeBeforeReserving(): void
+    public function testAPortHeldByALeftoverOfADeadSessionIsReclaimedAndReused(): void
+    {
+        $leftoverDir = BdtPaths::ensure($this->root, BdtPaths::FOLDER_CHROME_PROFILES, 'interactive' . $this->port);
+        $manager = $this->manager();
+        $this->host->listen($this->port, 5151, 'chrome.exe --user-data-dir="' . $leftoverDir . '"');
+        $this->host->lockProbe = fn(): bool => $this->isHeld($manager->portLockPath);
+
+        $lease = $this->reserve($manager);
+
+        $this->assertSame((string) $this->port, $lease->getConfigFileKey());
+        $this->assertSame([
+            ['kill', '5151', true],
+            ['remove', 'interactive' . $this->port, true]
+        ], $this->host->events, 'Killed and removed while this session holds the port lock');
+        $this->assertDirectoryExists($leftoverDir, 'The new session recreated its own profile dir');
+    }
+
+    /**
+     * Before reserving, the session reaps every interactive<port> dir whose port lock is free - its session
+     * died without releasing, however young the dir is - and keeps one whose lock is held by a live session,
+     * however old. A lane dir is never touched by RunTest.
+     */
+    public function testReserveSessionReapsOnlyInteractiveDirsWhosePortLockIsFree(): void
     {
         $profiles = BdtPaths::ensure($this->root, BdtPaths::FOLDER_CHROME_PROFILES);
-        $abandoned = $profiles . DIRECTORY_SEPARATOR . 'interactive9999';
-        $fresh = $profiles . DIRECTORY_SEPARATOR . 'interactive9998';
-        mkdir($abandoned);
-        mkdir($fresh);
-        touch($abandoned, time() - LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS - 60);
+        $dead = $profiles . DIRECTORY_SEPARATOR . 'interactive9999';
+        $live = $profiles . DIRECTORY_SEPARATOR . 'interactive9998';
+        $lane = $profiles . DIRECTORY_SEPARATOR . '0xdead_lane1';
+        mkdir($dead);
+        mkdir($live);
+        mkdir($lane);
+        touch($live, time() - 30 * 24 * 3600);
+        $lockDir = BdtPaths::ensure($this->root, BdtPaths::FOLDER_PORT_LOCKS);
+        $liveLock = fopen($lockDir . DIRECTORY_SEPARATOR . 'port_9998.lock', 'c');
+        $this->assertTrue(flock($liveLock, LOCK_EX | LOCK_NB));
+        $manager = $this->manager();
+        $this->host->lockProbe = fn(): bool => $this->isHeld($lockDir . DIRECTORY_SEPARATOR . 'port_9999.lock');
+        try {
+            $this->reserve($manager);
+        } finally {
+            flock($liveLock, LOCK_UN);
+            fclose($liveLock);
+        }
 
-        $this->reserve($this->manager());
+        $this->assertSame([['remove', 'interactive9999', true]], $this->host->events, 'Only the dead session is reaped, while this process holds its port lock');
+        $this->assertDirectoryDoesNotExist($dead);
+        $this->assertDirectoryExists($live);
+        $this->assertDirectoryExists($lane);
+        $this->assertFalse($this->isHeld($lockDir . DIRECTORY_SEPARATOR . 'port_9999.lock'), 'The reap gives the lock back');
+    }
 
-        $this->assertDirectoryDoesNotExist($abandoned);
-        $this->assertDirectoryExists($fresh);
-        $this->assertDirectoryExists($this->root . DIRECTORY_SEPARATOR . $this->profileDirRelative());
+    /**
+     * Tries a lock through a handle of its own: on every OS a second handle cannot take a held flock.
+     */
+    private function isHeld(string $lockPath): bool
+    {
+        $handle = fopen($lockPath, 'c');
+        $won = flock($handle, LOCK_EX | LOCK_NB);
+        if ($won) {
+            flock($handle, LOCK_UN);
+        }
+        fclose($handle);
+        return ! $won;
     }
 }
 
 /**
- * Local manager whose reap only records its arguments and whether the session's port was still locked, and
- * whose process snapshot is empty.
+ * Local manager whose OWN reap (the release step of its leases) only records its arguments and whether the
+ * session's port was still locked. Reaps of the leftover reclaimer go through the recording process host.
  */
 class RecordingLocalChromeManager extends LocalChromeManager
 {
@@ -207,15 +264,6 @@ class RecordingLocalChromeManager extends LocalChromeManager
 
     /** @var array<int,array<string,mixed>> One entry per reap */
     public array $reaps = [];
-
-    /**
-     * Reports no browser processes, so the age sweep in reserveSession() never enumerates (or kills) real
-     * processes of the machine running the test; it still removes the abandoned dirs it finds.
-     */
-    protected function listChromeProcessCommandLines(): ?array
-    {
-        return [];
-    }
 
     /**
      * Records the call instead of enumerating and killing browser processes.
