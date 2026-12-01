@@ -23,6 +23,13 @@ interface BrowserLeaseInterface
     /**
      * Returns the part of the generated config file name that makes it unique among concurrent sessions.
      *
+     * CONTRACT (generated config names depend on it - behat_interactive_<key>.yml, behat_scheduled_lane<N>_<key>.yml):
+     * - UNIQUE among all live sessions and lanes of this installation at the same time;
+     * - STABLE for the whole life of the lease (the same value from reservation to release);
+     * - only ASCII letters, digits, `_` and `-` (a valid file name part on every OS, nothing a shell acts on;
+     *   RunParallel recognizes its lane config files by exactly this alphabet).
+     * An implementation that cannot guarantee uniqueness must derive the key from a resource it holds locked.
+     *
      * WHY THE LEASE DECIDES IT: only the reserved resource is guaranteed unique among live runs (a locked port,
      * a locked endpoint); a name derived from anything else could be shared by two runs that overwrite each
      * other's config.

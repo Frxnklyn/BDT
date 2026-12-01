@@ -9,10 +9,11 @@ use exface\Core\Interfaces\WorkbenchInterface;
 /**
  * Shared reaper for orphaned Chrome process trees and their profile directories.
  *
- * WHY A TRAIT: both RunParallel (scheduled fleet, lane<N> profiles) and LocalChromeManager (the
- * interactive session of a RunTest run, interactive<port> profile) launch Chrome DETACHED. A worker/child
+ * WHY A TRAIT: both LocalChromeLaneSet (RunParallel's scheduled fleet, <run_uid>_lane<N> profiles) and
+ * LocalChromeManager (the interactive session of a RunTest run, interactive<port> profile) launch Chrome
+ * DETACHED. A worker/child
  * that is hard-killed on timeout leaves its Chrome tree alive, still holding a locked profile
- * dir. Both actions therefore need the identical end-of-run cleanup: find every Chrome bound to a
+ * dir. Both paths therefore need the identical end-of-run cleanup: find every Chrome bound to a
  * given profile dir, kill the tree, then remove the dir. Keeping one implementation guarantees the
  * two paths can never drift in HOW they match a Chrome to its profile (the lane1/lane10 prefix trap
  * is easy to reintroduce) or how they remove a locked profile tree.
@@ -22,8 +23,8 @@ use exface\Core\Interfaces\WorkbenchInterface;
  * otherwise-finished run - so callers invoke them from finally blocks.
  *
  * Only reapProfileDirQuietly() needs the using class to provide getWorkbench() (for its log lines;
- * RunParallel and LocalChromeManager have it). Every other method returns its findings and leaves the logging
- * to the caller.
+ * LocalChromeLaneSet and LocalChromeManager have it). Every other method returns its findings and leaves the
+ * logging to the caller.
  *
  * @method WorkbenchInterface getWorkbench()
  */
@@ -181,12 +182,86 @@ trait ChromeProfileReaperTrait
     }
 
     /**
+     * Tells whether a browser's profile dir belongs to THIS installation - the one ownership rule of every
+     * kill decision (port reclaim, launch leftover check, per-dir reap, both sweeps).
+     *
+     * WHY A NAME OR A MARKER IS NOT ENOUGH: several installations on one server ship the same port bands and
+     * the same profile names ("interactive<port>"), and each has its own lock folder. A port whose lock THIS
+     * installation wins can therefore be bound by a LIVE browser of another installation whose profile path
+     * also contains "\chrome_profiles\interactive<port>". Matching on that text killed it.
+     *
+     * THE RULE:
+     * 1. The process's profile dir lies in THIS profiles root: dirname($processUserDataDir) is the same directory
+     *    as $profilesRoot (isSameDirectory(): file identity, following junctions and symlinks). So a browser
+     *    launched through an older release path whose data folder is the same shared folder still counts as ours.
+     * 2. Or the dir name is a lane dir name (LaneNaming: "<run_uid>_lane<N>", globally unique by its run UID)
+     *    and a dir with that name exists below THIS profiles root - which covers a lane browser launched from
+     *    a release folder that has been deleted since.
+     * 3. Anything else - no resolvable path, another root - is NOT ours: never kill what cannot be proven ours.
+     *
+     * KNOWN LIMIT: an interactive browser launched from a release folder that has since been deleted cannot be
+     * resolved any more and is not reclaimed; it holds its port until it is stopped by hand or the machine
+     * restarts. That is preferred to killing another installation's live browser.
+     *
+     * @param string $processUserDataDir --user-data-dir of a process (as extractUserDataDir() returns it)
+     * @param string $profilesRoot       Absolute chrome_profiles root of this installation
+     */
+    protected function isProfileOfThisInstallation(string $processUserDataDir, string $profilesRoot): bool
+    {
+        if (! is_dir($profilesRoot)) {
+            return false;
+        }
+        $separator = $this->getProcessHost()->getDirectorySeparator();
+        $normalized = $this->normalizeProcessPath($processUserDataDir);
+        $sepPos = strrpos($normalized, $separator);
+        if ($sepPos === false) {
+            return false;
+        }
+        if ($this->isSameDirectory(substr($normalized, 0, $sepPos), $profilesRoot)) {
+            return true;
+        }
+        $name = substr($normalized, $sepPos + 1);
+        return $name !== ''
+            && LaneNaming::ownerRunUidOfLaneDir($name) !== null
+            && is_dir($profilesRoot . DIRECTORY_SEPARATOR . $name);
+    }
+
+    /**
+     * Tells whether two paths name the same existing directory, following junctions and symlinks.
+     *
+     * WHY FILE IDENTITY AND NOT realpath() STRINGS: on Windows realpath() resolves a junction but keeps the
+     * spelling stored in it - e.g. an 8.3 short name ("GIZEM~1.BIC") where the other path has the long one - so
+     * two spellings of the same folder compare unequal. stat() follows the link and reports the volume and file
+     * index (dev + ino), which identify the folder whatever the spelling. Only where a platform reports no
+     * inode (0) are the normalized realpath() strings compared instead. A path that does not exist is never the
+     * same directory.
+     */
+    private function isSameDirectory(string $a, string $b): bool
+    {
+        $statA = @stat($a);
+        $statB = @stat($b);
+        if ($statA === false || $statB === false) {
+            return false;
+        }
+        if ($statA['ino'] !== 0 && $statB['ino'] !== 0) {
+            return $statA['dev'] === $statB['dev'] && $statA['ino'] === $statB['ino'];
+        }
+        $realA = @realpath($a);
+        $realB = @realpath($b);
+        return $realA !== false && $realB !== false && $this->normalizeProcessPath($realA) === $this->normalizeProcessPath($realB);
+    }
+
+    /**
      * Kills every Chrome process tree bound to the given profile dir; returns the killed PIDs.
      *
      * WHY IDENTITY AND NOT ABSOLUTE-PATH EQUALITY: the absolute path embeds the deployment release
      * folder, so a Chrome launched before the last deployment carries a different string for the very
      * same physical profile and was never matched. profileIdentity() compares the release-independent
      * tail instead, so leftovers survive neither a deployment nor a coordinator restart.
+     *
+     * WHY THE OWNERSHIP CHECK ON TOP: the identity tail is the same in every installation of the server
+     * ("chrome_profiles\interactive<port>"); a process is only killed when isProfileOfThisInstallation()
+     * proves it ours.
      *
      * This matches Chrome's own children as well as the browser process, so an orphaned renderer whose
      * parent already died is still reaped. The host additionally tears down any tree that is still
@@ -213,7 +288,9 @@ trait ChromeProfileReaperTrait
             if ($dir === null) {
                 continue;
             }
-            if ($this->profileIdentity($dir, $profilesRoot) === $targetIdentity) {
+            // Same name is not enough: another installation uses the same names (isProfileOfThisInstallation()).
+            if ($this->profileIdentity($dir, $profilesRoot) === $targetIdentity
+                && $this->isProfileOfThisInstallation($dir, $profilesRoot)) {
                 $this->getProcessHost()->killTree((int) $pid);
                 $killed[] = (int) $pid;
             }
@@ -239,7 +316,8 @@ trait ChromeProfileReaperTrait
      * Kills every Chrome bound to ONE profile dir and removes the dir - logging what happened, never throwing.
      *
      * WHY ONE METHOD: the interactive close-out (today LocalChromeManager's session lease release, for the
-     * interactive<port> profile) and RunParallel (reapLaneProfile, for one lane after each feature or kill)
+     * interactive<port> profile) and the lane set (LocalChromeLaneSet::reapLaneProfile(), for one lane after
+     * each feature or kill)
      * carried the same snapshot -> kill -> settle ->
      * remove sequence, including the same NULL-snapshot rule, in two copies. A fix to one (e.g. the rule that a
      * dir must not be removed when the process list could not be read) would not have reached the other.
@@ -309,7 +387,8 @@ trait ChromeProfileReaperTrait
      *
      * WHY IT ALSO KILLS CHROMES WHOSE DIR NO LONGER EXISTS: a partially-removed profile leaves the
      * browser alive with a user-data-dir that is gone from disk; such a process can never be matched by
-     * dir age again and would survive forever.
+     * dir age again and would survive forever. Like every kill, it is limited to browsers of THIS
+     * installation (isProfileOfThisInstallation()).
      *
      * WHY AGE-BASED AND NOT "not my run_uid": a concurrent run's freshly created profile must never be
      * reaped. The age threshold must comfortably exceed the longest expected run duration.
@@ -367,7 +446,9 @@ trait ChromeProfileReaperTrait
                     continue;
                 }
                 $identity = $this->profileIdentity($dir, $profilesRoot);
-                if ($identity === null) {
+                // Only browsers of THIS installation (isProfileOfThisInstallation()); a dir that is gone from
+                // our root still counts, because the rule resolves its parent, the root itself.
+                if ($identity === null || ! $this->isProfileOfThisInstallation($dir, $profilesRoot)) {
                     continue;
                 }
                 if (isset($stale[$identity]) || ! is_dir($dir)) {
@@ -470,7 +551,7 @@ trait ChromeProfileReaperTrait
             foreach ($chromeProcesses as $pid => $commandLine) {
                 $dir = $this->extractUserDataDir($commandLine);
                 $identity = $dir === null ? null : $this->profileIdentity($dir, $profilesRoot);
-                if ($identity !== null && isset($orphanDirs[$identity])) {
+                if ($identity !== null && isset($orphanDirs[$identity]) && $this->isProfileOfThisInstallation($dir, $profilesRoot)) {
                     $this->getProcessHost()->killTree((int) $pid);
                     $lines[] = 'Reaped orphan Chrome PID ' . (int) $pid . ' of inactive run, profile ' . $dir;
                     $killedAny = true;

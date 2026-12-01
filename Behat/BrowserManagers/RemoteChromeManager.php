@@ -250,10 +250,10 @@ class RemoteChromeManager extends AbstractBrowserManager implements BrowserTabCo
      * WHY THE CONFIG IS EMPTY BUT PRESENT: an attached browser has no per-run values, yet the key must be
      * written so it replaces the base config's local defaults (see GeneratedBehatConfig::buildExtensions()).
      *
-     * WHY PUBLIC: it is the one place that knows how an attached browser appears in a generated config;
-     * reserveSession() uses it, and so can a caller that needs the description without attaching.
+     * WHY PRIVATE: it is the one place that knows how an attached browser appears in a generated config, and
+     * reserveSession() is its only caller; tests read the fragment through a reserved lease.
      */
-    public function buildConfigFragment(): BrowserConfigFragment
+    private function buildConfigFragment(): BrowserConfigFragment
     {
         return new BrowserConfigFragment(
             ChromeDevToolsHttpClient::normalizeEndpoint($this->getApiUrl()),

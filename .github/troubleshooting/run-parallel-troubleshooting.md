@@ -22,6 +22,11 @@ Each entry has four parts:
 | RunTest killed after 1800 s although `PARALLEL.WORKER_TIMEOUT_SECONDS` is `0` (meant: disabled) | [PARALLEL.WORKER_TIMEOUT_SECONDS = 0 meant two different things](#parallelworker_timeout_seconds--0-meant-two-different-things) |
 | A RunParallel started with `--tags=" "` (blank) ran unfiltered or only by `--feature`/`--suite` | [RunParallel accepted a blank --tags and then dropped it](#runparallel-accepted-a-blank---tags-and-then-dropped-it) |
 | Rerun from the Test Runs console answers "Command not allowed!" | [Consoles and the test queue only accept the BDT's own commands](#consoles-and-the-test-queue-only-accept-the-bdts-own-commands) |
+| After a RunTest or a parallel run was killed, every new RunTest gets a higher port (`Allocated port 9203 ...` instead of 9201) for hours; `chrome.exe` processes of old runs keep running | [A killed run's browser blocked its port for hours](#a-killed-runs-browser-blocked-its-port-for-hours) |
+| A tester's browser in ANOTHER BDT installation on the same server closes when a run of this installation starts | [A killed run's browser blocked its port for hours](#a-killed-runs-browser-blocked-its-port-for-hours) (only browsers of THIS installation are stopped since that fix) |
+| Two parallel runs started close together: features of one run show up under the other run, or a lane uses the other run's browser port | [Two parallel runs shared their lane configs](#two-parallel-runs-shared-their-lane-configs) |
+| A long parallel run loses its browsers when another run starts (`Reaped abandoned Chrome PID ...` in the other run's log) | [The startup sweep reaped the browser of a long run](#the-startup-sweep-reaped-the-browser-of-a-long-run) |
+| The nightly scheduled run fails at once with `Command "vendor/bin/action axenox.BDT:Behat init" not allowed in CLI queue "axenox.BDT.BEHAT_TASKS"!` | [The scheduled task's "Behat init" was refused by the test queue](#the-scheduled-tasks-behat-init-was-refused-by-the-test-queue) |
 | A run is refused at start with "cannot be re-run from the Test Runs console" | [Consoles and the test queue only accept the BDT's own commands](#consoles-and-the-test-queue-only-accept-the-bdts-own-commands) |
 | "No feature/scenario matched the requested scope/tags - nothing was run." | [An empty scope reported success](#an-empty-scope-reported-success) |
 | Rerun starts `--tags="A&amp;&amp;B"` and ends as "no feature files matched ... Nothing to run" | [Rerun button sends HTML-encoded values](#rerun-button-sends-html-encoded-values) |
@@ -185,7 +190,7 @@ This section covers three places that execute a command string: the **rerun cons
 - **One definition for every list:** `Behat/Common/ConsoleCommandPolicy.php`. Every pattern matches the WHOLE command (`^...$`, flag `D` so `$` does not accept a trailing line break) and is a WHITELIST of characters. The lists:
   - **rerun console** (`rerunPatterns()`, copy in `Model/axenox.BDT.run/08_OBJECT_ACTION.json`): the run command and `Behat init`.
   - **feature-files console** (`featureConsolePatterns()`, copy in `Model/99_PAGE/axenox.bdt.feature-files.json`): the run command, `Behat init`, `Behat init --addApp=<app alias>` and `vendor/bin/behat "vendor/<path>.feature" --colors --dry-run`. No `git`, no `whoami`, no free `behat`.
-  - **queue `BEHAT_TASKS`** (`queuePatterns()`, copy in `Model/17_QUEUE.json`): only the run command.
+  - **queue `BEHAT_TASKS`** (`queuePatterns()`, copy in `Model/17_QUEUE.json`): the run command and `Behat init` in its exact form (no options, nothing appended) - the scheduled task (`Model/18_SCHEDULER.json`) runs `Behat init` before RunParallel, because the run actions do not create the root `behat.yml` themselves.
 - The **run command** is `vendor/bin/action axenox.BDT:RunTest` or `RunParallel` (either slash) followed only by ` --name=value` options. A bare value may contain only letters of any script (e.g. `ä ö ü ß`), digits and `@ _ . : / \ , ~ = - +`. A value in double quotes may additionally contain space, `&`, `|`, `(` and `)`. Never allowed: `"` inside a value, `%`, `!`, `;`, `$`, a backtick, `?` (a wildcard in a shell), `<`, `>`, `^`, tab, line break. **A quoted value may not end in `\` or `/`** - that closes the queue bypass above. RunTest/RunParallel record a folder path without its trailing separator, so a folder run stays repeatable.
 - `Behat init --addApp=<alias>` accepts only an app alias (`my.APP`: two or more dot-separated parts of letters, digits and `_`). The dry run accepts only a quoted path that starts with `vendor`, contains no `..` segment (a folder named exactly `..`, with either slash - dots inside a name such as `a..b` are fine) and ends in `.feature`, with exactly `--colors --dry-run`, and the executable spelled `behat` in lower case (Linux file names are case-sensitive).
 - The page's presets and buttons use these forms: "Run file" uses `--feature="vendor/<...>"` (RunTest has no positional feature argument), "Run suite"/"Run tags" quote their values, "Validate file" calls lower-case `vendor/bin/behat` with a quoted path. The "Run file" button keeps one space after its closing quote on purpose: the jEasyUI console strips every `"` from both ends of a `run_command(...)` argument, which would otherwise remove the quote that closes `--feature`; the console trims the space before it checks the command.
@@ -523,7 +528,8 @@ entry explains.
 
 * Resource reclamation now runs **before** any DB-backed logging, and cleanup is independently
   guarded so a failing logger can only cost a log line.
-* All path construction routed through single helpers (`laneProfileDir()`, `chromeProfilesRoot()`).
+* All path construction routed through single helpers (`laneProfileDir()`, `chromeProfilesRoot()`, today in
+  `LocalChromeLaneSet` - see "Where the browser resources of the lanes live").
 * Only single quotes are escaped in YAML values; backslashes are left alone.
 * Reaping happens after **every feature run** (not only at end of run), plus an end-of-run backstop,
   plus an identity-based and an age-based sweep at the start of the next run.
@@ -683,10 +689,10 @@ is retried up to three times before giving up). Every caller distinguishes the t
   Profile dirs are NOT deleted in this case: removing a profile while its browser may still be alive
   is what produces an orphan process that later sweeps cannot attribute.
 
-Affected paths: `LocalChromeManager::stop()`, `RunParallel::cleanupLaneChromes()`, and both sweeps in
+Affected paths: `LocalChromeManager::stop()`, `LocalChromeLaneSet::cleanupLaneChromes()`, and both sweeps in
 `ChromeProfileReaperTrait`, plus the single-dir reap `ChromeProfileReaperTrait::reapProfileDirQuietly()`
-used by `RunParallel::reapLaneProfile()` and by RunTest's interactive close-out (formerly
-`RunTest::cleanupInteractiveChrome()`).
+used by `LocalChromeLaneSet::reapLaneProfile()` and by RunTest's
+interactive close-out (formerly `RunTest::cleanupInteractiveChrome()`).
 
 ### What to do when you see the warning
 Nothing is lost — the next run's startup sweep reclaims what was skipped. Repeated warnings mean the
@@ -855,7 +861,10 @@ In the web console this is a plain message. On the command line the action ends 
 
 **Cause:** The configured executable path is missing or points to a directory. Previously a bad path
 could surface as a separate launch failure in each lane. The coordinator now checks it once before
-creating the run or starting workers.
+creating the run or starting workers (`SupportsParallelLanesInterface::validateForLanes()`, for a local
+browser `LocalChromeManager`). RunTest runs the
+same check at the start of `reserveSession()`, so the same message now also appears there - inside the
+run, under its run UID - instead of as a launch failure of the Behat child.
 
 **What to do:** Check `executable` in the `config` of the selected entry of `BROWSER.DEFINITIONS`, or the
 legacy `BROWSER.MANAGER_CONFIG.executable` or `PARALLEL.CHROME_PATH`. Relative paths are resolved from the
@@ -885,13 +894,13 @@ installation and user layers, or migrate all settings into `BROWSER.DEFINITIONS`
 **Symptom:** The coordinator banner reports `port 9222` while lanes use another port range.
 
 **Cause:** The coordinator does not own a browser port; the normal manager description previously reported
-the default driver port in the banner. The banner now uses a port-free coordinator description and displays the resolved scheduled lane band,
-including any `bdt_parallel.yml` override, and passes the same band to the fleet.
+the default driver port in the banner. The banner now prints the lane set's description
+(`BrowserLaneSetInterface::describe()`), which resolves the scheduled lane band - including any
+`bdt_parallel.yml` override - once and reserves the lanes from that same band. The line reads
+`Browser:  local Chrome, headless, lanes on ports <a>-<b>`.
 
 **What to do:** Compare `lanes on ports` in the banner with the lane port in the worker log. Check
 `bdt_parallel.yml` and `port_band_scheduled` in the `config` of the selected entry of `BROWSER.DEFINITIONS` if the band is unexpected.
-The coordinator reference now declares the parallel-lane capability as well as the browser interface,
-so banner calls to the lane-specific description are checked without changing runtime behavior.
 
 ## Choosing a browser with --browser
 
@@ -914,3 +923,141 @@ so banner calls to the lane-specific description are checked without changing ru
 - Add the browser to `BROWSER.DEFINITIONS` (manager plus its config, for example `endpoint` and `base_url` for a remote browser) and pass `--browser=<name>`, or make it the default with `BROWSER.DEFAULT`.
 - A different Chrome executable goes into the `executable` setting of a local definition.
 - For an older run, start it again with the same tags and `--browser` instead of using its rerun button.
+
+## Where the browser resources of the lanes live
+
+**Symptom:** You look for the lane port, the lane profile dir, the per-feature reap or the startup sweeps in
+`RunParallel` and cannot find them.
+
+**Cause:** RunParallel holds no browser resource. Everything browser-specific of a lane belongs to the
+browser manager's lane set: `SupportsParallelLanesInterface::openLaneSet()` returns a `BrowserLaneSetInterface`
+(local browser: `Behat/BrowserManagers/LocalChromeLaneSet.php`), and every lane is a
+`BrowserLaneLeaseInterface`:
+
+| Concern | Where |
+|---|---|
+| Executable check before the run row | `LocalChromeManager::validateForLanes()` (private `assertExecutableIsFile()`, also run by `reserveSession()`) |
+| Scheduled port band and the banner's `Browser:` value | `LocalChromeLaneSet::describe()` (band resolved once, on first use) |
+| Startup sweeps | `LocalChromeLaneSet::sweepLeftovers()` - RunParallel decides the active runs (`findActiveRunUids()`) and logs the lines |
+| Lane port lock and profile dir | `LocalChromeLaneSet::reserveLane()` and its private helpers (`laneProfileDir()`, `laneProfileSegments()`, `ensureLaneProfileDir()`); a port a dead run's browser of this installation still holds is reclaimed by `LocalChromeLeftoverReclaimer::reclaimOwnLeftoverOnPort()` |
+| Profile dir before every feature | `BrowserLaneLeaseInterface::prepareForFeature()` |
+| Reap after every feature and in `killHungLane()` | `BrowserLaneLeaseInterface::resetAfterFeature()` (never throws) |
+| End-of-run cleanup, then unlocking every lane port | `BrowserLaneSetInterface::close()` - one process snapshot, never throws, idempotent; afterwards RunParallel's `deleteLaneConfigs()` deletes the run's lane configs; those of killed runs are removed at the next start by `deleteStaleLaneConfigs()` |
+| Giving one lane back early (its lane config could not be written) | `$laneLease->release()` - reaps the lane dir, then unlocks its port |
+
+RunParallel keeps: input checks, run row / lifecycle, `findActiveRunUids()`, the feature queue, worker
+processes and their logs, writing the lane config `behat_scheduled_lane<N>_<key>.yml` (from the lease's config
+fragment and file key) and the close-out.
+Names on disk are a contract between runs: `portlocks\port_<n>.lock`, `chrome_profiles\<run_uid>_lane<N>`.
+
+**How to recognize the same problem next time:** if a lane leaks a browser or a port, look in
+`LocalChromeLaneSet` (lane resources) or `BrowserLaneLease` (the never-throw guard of the per-feature reset),
+not in RunParallel. The ordering invariant "every lane browser gone before any lane port is unlocked" is
+pinned by `LocalChromeLaneSetTest::testCloseKillsAndRemovesEveryLaneOfTheRunBeforeItUnlocksAnyPort`, the
+"browser freed before the DB logger" order of `killHungLane()` by `RunParallelLaneLifecycleTest`.
+
+## The scheduled task's "Behat init" was refused by the test queue
+
+**Symptom:** The nightly scheduled test run does not start. The task in the queue `axenox.BDT.BEHAT_TASKS`
+fails right away with `Command "vendor/bin/action axenox.BDT:Behat init" not allowed in CLI queue
+"axenox.BDT.BEHAT_TASKS"!`; no test run appears on the Test Runs page.
+
+**Cause:** The scheduled task (`Model/18_SCHEDULER.json`) runs two commands: first `Behat init`, which
+writes the root `behat.yml` of the server, then `RunParallel`. RunParallel does not create that file
+itself, so on a server where nobody ran `Behat init` by hand the run had nothing to start with. The queue,
+however, only accepts commands from a fixed list (see "Consoles and the test queue only accept the BDT's
+own commands"), and that list contained the run command only - so the first command of the task was
+refused and the run never started.
+
+**What the code does now:** the queue list (`ConsoleCommandPolicy::queuePatterns()`, copy in
+`Model/17_QUEUE.json`) also accepts `vendor/bin/action axenox.BDT:Behat init` - in exactly this form,
+with either slash. It is still refused with any option (also `--addApp=...`), with any other word after
+`init`, and with anything appended (`& ...`, `; ...`, a line break), because every queue command runs in
+a shell. `ConsoleAllowListTest` checks every command of the scheduled task against the queue list, so a
+scheduler change the queue would refuse fails a test before it reaches a server.
+
+**How to recognize it again:** the queue error names a command that is not `RunTest`/`RunParallel`.
+Compare it with the list in "Consoles and the test queue only accept the BDT's own commands"; a new
+command for the scheduled task needs a pattern in `ConsoleCommandPolicy` and the same pattern in
+`Model/17_QUEUE.json`, never a wider free-text pattern.
+
+## A killed run's browser blocked its port for hours
+
+**Symptom:** After a RunTest was stopped hard (browser tab closed during a long run, IIS recycle, server
+restart of PHP, task killed) every following RunTest prints a higher port than usual - `Allocated port 9203
+(band 9201-9250)` instead of 9201 - and this lasts for hours. In the Task Manager, `chrome.exe` processes of
+the killed run keep running. The same happens to the lanes of a parallel run after the coordinator was
+killed: the next fleet's lanes start on higher ports.
+
+**Cause:** Every run takes a lock on its browser port and keeps it until it ends; at the end it closes its
+browser first and only then gives the lock back. A run that is killed never gets to that point: the
+operating system drops its lock, but the browser BDT started for it keeps running and keeps listening on the
+port. The next run took the free lock, saw "something is listening on this port" and skipped it as busy -
+and so did every run after it, until a cleanup that only looks at age (6 hours or more) removed the browser.
+
+**What the code does now:** when a run wins a port's lock, it knows the previous owner is gone. If the port is
+still in use, it checks who listens on it. Only a browser whose profile folder lies in THIS installation's
+`chrome_profiles` folder is the dead run's leftover: it is stopped, its profile folder deleted, and the port
+is used. Anything else - a browser of a user, another program, a process whose details cannot be read, and in
+particular a BDT browser of ANOTHER installation on the same server - is never stopped; that port is skipped
+as before. Other installations use the same ports and the same profile names (`interactive9201`), but have
+their own lock folder, so a free lock here says nothing about their browsers; the decision is made by the
+folder, not by the name. A port whose lock another live run of this installation holds is not even looked
+at. RunTest also deletes the `interactive<port>` profile folder of every dead RunTest before it starts -
+again only when that port's lock is free, so a tester who is still working is never affected, however long
+the session runs. One port scan spends at most 10 seconds on such reclaims; after that, busy ports are
+simply skipped.
+
+**Known limit:** a RunTest browser started from a release folder that has since been deleted (after a
+deployment) can no longer be shown to belong to this installation. It is left running and keeps its port
+until it is stopped by hand (Task Manager) or the server restarts. Lane browsers are still recognized by
+their unique folder name.
+
+**How to recognize it:** the log contains `BDT leftover reclaim: killed orphan Chrome PID <pid> on port <port>
+(profile dir ...)` or `BDT interactive leftover sweep: reaped ...\interactive<port> (its port lock was free)`.
+If ports still drift upwards, find the process on the port (`Get-NetTCPConnection -LocalPort <port>` gives
+the PID, `Get-CimInstance Win32_Process -Filter "ProcessId=<pid>"` its command line). A `--user-data-dir`
+outside this installation's `data\axenox\BDT\chrome_profiles` folder - another installation, a user's
+browser, or a deleted release folder - is left alone on purpose. Two BDT installations on the same server
+should still use port bands that do not overlap: a live browser of the other installation is never stopped,
+so it keeps its port and our runs move to the next one.
+
+## Two parallel runs shared their lane configs
+
+**Symptom:** Two RunParallel runs ran at the same time (two scheduled tasks, or a manual run next to the
+nightly one). Afterwards results of one run appear under the other run on the Test Runs page, a run is
+missing features it executed, or a lane log shows a browser port of the other run.
+
+**Cause:** Each lane of a run gets a small configuration file that tells its Behat worker which run it
+belongs to (run UID) and which browser port to use. That file was named after the lane number only -
+`behat_scheduled_lane1.yml` - so lane 1 of both runs wrote the same file. Whichever run wrote last won, and
+a worker of the other run started with the wrong run UID and port.
+
+**What the code does now:** the file name also contains the lane's browser port, which no other live run can
+have at the same time (the port is locked): `behat_scheduled_lane1_9251.yml`. Each run deletes its own lane
+files when it ends.
+
+**How to recognize it:** lane files in the installation root now always end in `_<port>.yml`. A run that
+was killed before its end cannot delete its own files; they are removed at the next RunParallel start once
+they are older than a run may last (at least 6 hours), so a concurrent run's files are never touched. Only
+files with exactly the names BDT writes are removed; a hand-written `behat_scheduled_lane_debug.yml` stays. Old files named `behat_scheduled_lane<N>.yml` are removed the
+same way. Each removal appears in the run log under "Run summary" and in the log as
+`BDT lane config sweep: Removed abandoned lane config ...`.
+
+## The startup sweep reaped the browser of a long run
+
+**Symptom:** A parallel run that runs for a long time (longer than 6 hours) suddenly loses lane browsers
+when another parallel run starts; the other run's log lists `Reaped abandoned Chrome PID ...` and
+`Removed abandoned profile dir ...` for profile folders of the long run.
+
+**Cause:** At start, a parallel run cleans up profile folders that nobody has touched for a while, because
+it cannot tell who owns them otherwise. That limit was fixed at 6 hours - shorter than a run may legally
+last (the scheduled task allows several hours). A long run whose profile folder had not changed for 6 hours
+looked abandoned.
+
+**What the code does now:** the cleanup waits at least as long as a run may last - the run time the scheduler
+grants plus a safety margin - and never less than 6 hours. When that run time is unknown, 6 hours applies as
+before.
+
+**How to recognize it:** the `Removed abandoned profile dir` lines name folders `<run_uid>_lane<N>`; compare
+the run UID with the runs that were active at that time on the Test Runs page.

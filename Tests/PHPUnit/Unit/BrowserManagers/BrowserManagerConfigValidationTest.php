@@ -92,15 +92,18 @@ class BrowserManagerConfigValidationTest extends TestCase
     }
 
     /**
-     * A coordinator has no lane port, while the normal description retains its existing port behavior.
+     * A lane set describes the browser mode and the lane band without any driver port, while the normal
+     * description retains its existing port behavior.
      */
     public function testLocalLaneDescriptionOmitsPortWithoutChangingNormalDescription(): void
     {
         $coordinator = $this->local(['executable' => 'chrome.exe', 'headless' => true]);
         $lane = $this->local(['executable' => 'chrome.exe', 'headless' => true, 'port' => 9251]);
+        // No bdt_parallel.yml next to this path, so the configured (default) scheduled band applies.
+        $behatConfig = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'bdt_no_override_' . bin2hex(random_bytes(6)) . DIRECTORY_SEPARATOR . 'behat.yml';
 
-        $this->assertSame('local Chrome, headless', $coordinator->describeForParallelLanes());
-        $this->assertSame('local Chrome, headless', $lane->describeForParallelLanes());
+        $this->assertSame('local Chrome, headless, lanes on ports 9251-9300', $coordinator->openLaneSet(sys_get_temp_dir(), $behatConfig, 'run-uid')->describe());
+        $this->assertSame('local Chrome, headless, lanes on ports 9251-9300', $lane->openLaneSet(sys_get_temp_dir(), $behatConfig, 'run-uid')->describe());
         $this->assertSame('local Chrome, headless, port 9222', $coordinator->describe());
         $this->assertSame('local Chrome, headless, port 9251', $lane->describe());
     }

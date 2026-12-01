@@ -38,13 +38,25 @@ use exface\Core\Exceptions\RuntimeException;
  * to AbstractBrowserManager, so this class holds only the Chrome-specific launch and recovery logic.
  *
  * LIFECYCLE: created by BrowserManagerFactory; start() launches Chrome (or reuses a healthy one),
- * stop() kills the owned process tree and sweeps the profile directory for survivors. RunTest and
- * RunParallel supply `port` and `user_data_dir` as runtime overrides.
+ * stop() kills the owned process tree and sweeps the profile directory for survivors. The coordinator's
+ * manager (never started) reserves the run's browser resources - reserveSession() for RunTest,
+ * openLaneSet() (a LocalChromeLaneSet) for RunParallel - and writes `port` and `user_data_dir` into the
+ * generated config, from which the manager inside the Behat child is built.
  */
-class LocalChromeManager extends AbstractBrowserManager implements BrowserTabControlInterface, SupportsParallelLanesInterface
+class LocalChromeManager extends AbstractBrowserManager implements BrowserTabControlInterface, OwnsBrowserProcessInterface, SupportsParallelLanesInterface
 {
     use ChromeProfileReaperTrait;
     use PortProbingTrait;
+
+    /**
+     * Profiles untouched for longer than this are abandoned and reclaimed by the lane set's age-based sweep.
+     *
+     * WHY A MINIMUM AND NOT THE THRESHOLD ITSELF: a profile of a live run must never look abandoned, so the
+     * lane set uses at least the longest a run may last (see BrowserLaneSetInterface::sweepLeftovers()); this
+     * value covers runs whose lifetime is unknown. Interactive profiles are not judged by age at all - RunTest
+     * reclaims one only when its port lock proves the owner gone (see reserveSession()).
+     */
+    public const STALE_PROFILE_MAX_AGE_SECONDS = 6 * 3600;
 
     private const DEFAULT_PORT = 9222;
     private const DEFAULT_PORT_BAND_INTERACTIVE = '9201-9251';
@@ -58,10 +70,6 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     // Per-project bdt_parallel.yml key for the interactive band. Lives NEXT TO the scheduled
     // "port_band" key in the same override file; either may be present independently.
     private const OVERRIDE_KEY_INTERACTIVE = 'port_band_interactive';
-
-    // Log label and settle pause of the reap when an interactive session is released.
-    private const INTERACTIVE_CLEANUP_LOG_LABEL = 'BDT interactive cleanup';
-    private const INTERACTIVE_CLEANUP_SETTLE_MICROSECONDS = 1_000_000;
 
     private ?int $pid = null;
     private ?int $port = null;
@@ -187,8 +195,8 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * @uxon-type string
      * @uxon-default 9251-9300
      * 
-     * WHY RETAINED HERE: the scheduled band belongs to the local manager's configuration; RunParallel
-     * reads it through getPortBandScheduled() for its lanes.
+     * WHY RETAINED HERE: the scheduled band belongs to the local manager's configuration; openLaneSet()
+     * hands it to the run's lane set through getPortBandScheduled().
      */
     public function setPortBandScheduled(string $portBand): void
     {
@@ -249,7 +257,7 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
         $existingPid = $this->findPidByPort($port);
         if ($existingPid !== null) {
             $commandLine = $this->getProcessCommandLine($existingPid);
-            if ($commandLine !== null && $this->isOwnLeftover($commandLine, $userDataDir)) {
+            if ($commandLine !== null && $this->createLeftoverReclaimer(dirname($userDataDir))->isOwnLeftover($commandLine)) {
                 $this->getLogbook()->addLine("Found OUR leftover process PID {$existingPid} (command line matches our user_data_dir) — stopping it before launching a new instance");
                 $this->pid = $existingPid;
                 $this->stop();
@@ -383,11 +391,11 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     }
 
     /**
-     * Supplies the local PID required by fleet diagnostics and lane cleanup.
+     * Supplies the local PID required by diagnostics.
      *
      * {@inheritDoc}
      *
-     * @see SupportsParallelLanesInterface::getPid()
+     * @see OwnsBrowserProcessInterface::getPid()
      */
     public function getPid(): ?int
     {
@@ -395,11 +403,11 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     }
 
     /**
-     * Supplies the local debugging port required by lane-scoped behavior.
+     * Supplies the local debugging port required by diagnostics.
      *
      * {@inheritDoc}
      *
-     * @see SupportsParallelLanesInterface::getPort()
+     * @see OwnsBrowserProcessInterface::getPort()
      */
     public function getPort(): ?int
     {
@@ -422,7 +430,7 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * Builds the DevTools URL of a local Chrome on the given port - the single source of truth for it.
      *
      * WHY STATIC: the URL is needed for ports this instance does not run Chrome on. The coordinator's
-     * manager describes lane and interactive sessions (buildLaneConfigFragment()) whose Chrome is launched
+     * manager describes lane and interactive sessions (buildConfigFragment()) whose Chrome is launched
      * later by another manager instance inside the Behat child, which then needs the same URL at run time
      * (getApiUrl(), waitUntilReady()). Deriving it from instance state would tie it to the wrong port, and
      * two hand-built strings would drift apart. The literal 127.0.0.1 (not "localhost") avoids the IPv6
@@ -459,23 +467,42 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * before the port is unlocked means the freed port cannot be reclaimed by another interactive run whose
      * fresh interactive<port> dir this reap would then delete. reapProfileDirQuietly() never throws.
      *
+     * WHY THE EXECUTABLE IS CHECKED FIRST: otherwise a wrong path would surface only inside the Behat child, as
+     * a launch failure after config, log and child process existed. It is the same check RunParallel runs before
+     * its run row (validateForLanes()), so both actions refuse the same configurations with the same message.
+     *
+     * WHY THE INTERACTIVE LEFTOVERS ARE RECLAIMED HERE: a hard-killed RunTest never releases its lease, so its
+     * browser and its interactive<port> dir stay behind; installations that never run RunParallel have no other
+     * sweep. Only provably dead sessions of THIS installation are touched
+     * (LocalChromeLeftoverReclaimer::reclaimDeadInteractiveProfiles()), and it runs before this session's own
+     * port is reserved.
+     *
+     * WHY THE PORT SCAN MAY RECLAIM A BOUND PORT: a dead session's browser may still listen on its port, which
+     * would otherwise push every later RunTest to the next port for hours
+     * (LocalChromeLeftoverReclaimer::reclaimOwnLeftoverOnPort()).
+     *
      * {@inheritDoc}
      * @see BrowserManagerInterface::reserveSession()
      */
     public function reserveSession(string $workingDir, string $behatConfigPath): BrowserLeaseInterface
     {
+        $this->assertExecutableIsFile($workingDir);
+        $reclaimer = $this->createLeftoverReclaimer(BdtPaths::absolute($workingDir, BdtPaths::FOLDER_CHROME_PROFILES));
+        $reclaimer->reclaimDeadInteractiveProfiles();
+        $logger = $this->getWorkbench()->getLogger();
+
         [$portStart, $portEnd] = $this->resolvePortBand(
             $behatConfigPath,
             self::OVERRIDE_KEY_INTERACTIVE,
             $this->getPortBandInteractive(),
             BrowserManagerFactory::describeSetting($this->getBrowserName(), 'port_band_interactive')
         );
-        $reservation = $this->reserveFreePort($portStart, $portEnd);
+        $reservation = $this->reserveFreePort($portStart, $portEnd, [], $reclaimer->reclaimOwnLeftoverOnPort(...));
         $port = $reservation['port'];
         try {
             // ensure() creates the dir or throws; the name comes from the same method the release step uses.
             BdtPaths::ensure($workingDir, BdtPaths::FOLDER_CHROME_PROFILES, $this->interactiveProfileDirName($port));
-            $fragment = $this->buildLaneConfigFragment($port, $this->interactiveProfileDirRelative($port));
+            $fragment = $this->buildConfigFragment($port, $this->interactiveProfileDirRelative($port));
         } catch (\Throwable $e) {
             // Not a suppression: rethrown at once, after giving back the port (see docblock).
             $this->releaseReservation($reservation);
@@ -490,17 +517,107 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
             [
                 'reap profile dir' => fn() => $this->reapProfileDirQuietly(
                     $profileDirAbsolute,
-                    self::INTERACTIVE_CLEANUP_LOG_LABEL,
-                    self::INTERACTIVE_CLEANUP_SETTLE_MICROSECONDS
+                    LocalChromeLeftoverReclaimer::INTERACTIVE_CLEANUP_LOG_LABEL,
+                    LocalChromeLeftoverReclaimer::INTERACTIVE_CLEANUP_SETTLE_MICROSECONDS
                 ),
                 'release port lock' => fn() => $this->releaseReservation($reservation)
             ],
-            $this->getWorkbench()->getLogger()
+            $logger
         );
     }
 
     /**
+     * Refuses an executable that is not a file, so RunParallel fails before its run row and lanes exist.
+     *
+     * {@inheritDoc}
+     * @see SupportsParallelLanesInterface::validateForLanes()
+     */
+    public function validateForLanes(string $workingDir): void
+    {
+        $this->assertExecutableIsFile($workingDir);
+    }
+
+    /**
+     * Opens the run's LocalChromeLaneSet with everything only this manager knows.
+     *
+     * WHY THE SET GETS VALUES AND A BUILDER INSTEAD OF THE MANAGER: the set needs the configured band, the
+     * executable and the one config fragment builder this manager shares with its interactive session - but
+     * none of the manager's launch state. Handing over exactly those keeps buildConfigFragment() private and
+     * the set independent of a manager instance that might be started or stopped meanwhile.
+     *
+     * WHY IT DOES NOT RESOLVE THE BAND: the set resolves it on first use (see LocalChromeLaneSet::$portBand),
+     * so opening the set reads no file and cannot fail on a malformed bdt_parallel.yml before the sweeps ran.
+     *
+     * WHY THE SET GETS THE MANAGER'S RECLAIMER: a lane port is reclaimed by exactly the rule the interactive
+     * session uses (LocalChromeLeftoverReclaimer); a second copy in the set could drift from it.
+     *
+     * {@inheritDoc}
+     * @see SupportsParallelLanesInterface::openLaneSet()
+     */
+    public function openLaneSet(string $workingDir, string $behatConfigPath, string $runUid): BrowserLaneSetInterface
+    {
+        return new LocalChromeLaneSet(
+            $this->getWorkbench(),
+            $this->getProcessHost(),
+            $workingDir,
+            $behatConfigPath,
+            $runUid,
+            $this->getPortBandScheduled(),
+            BrowserManagerFactory::describeSetting($this->getBrowserName(), 'port_band_scheduled'),
+            $this->getExecutable(),
+            $this->describeBrowserMode(),
+            fn(int $port, string $userDataDirRelative): BrowserConfigFragment => $this->buildConfigFragment($port, $userDataDirRelative),
+            $this->createLeftoverReclaimer(BdtPaths::absolute($workingDir, BdtPaths::FOLDER_CHROME_PROFILES))
+        );
+    }
+
+    /**
+     * Creates the leftover reclaimer for one profiles root, with this manager's process host and executable.
+     *
+     * WHY ONE FACTORY: reserveSession(), openLaneSet() and doStart() must judge ownership and reclaim with the
+     * same process host and browser image; building the reclaimer in three places could let them differ.
+     *
+     * @param string $profilesRoot Absolute chrome_profiles root of this installation
+     */
+    private function createLeftoverReclaimer(string $profilesRoot): LocalChromeLeftoverReclaimer
+    {
+        return new LocalChromeLeftoverReclaimer($this->getWorkbench(), $this->getProcessHost(), $profilesRoot, $this->getExecutable());
+    }
+
+    /**
+     * Rejects a missing browser executable before a session or any lane is reserved.
+     *
+     * Relative paths are resolved against the installation root, just as local browser startup
+     * resolves them against the worker's installation-root working directory. Checking up front avoids
+     * turning one configuration error into a separate launch failure in every lane or in the Behat child.
+     *
+     * WHY ONE METHOD: RunParallel (validateForLanes()) and RunTest (reserveSession()) must refuse exactly the
+     * same paths with the same message.
+     *
+     * @throws RuntimeException if the configured executable is empty or not a file
+     */
+    private function assertExecutableIsFile(string $workingDir): void
+    {
+        $executable = $this->getExecutable();
+        $path = $executable;
+        if ($path !== null && $path !== '' && FilePathDataType::isRelative($path)) {
+            $path = rtrim($workingDir, '\\/') . DIRECTORY_SEPARATOR . $path;
+        }
+        if ($path === null || $path === '' || ! is_file($path)) {
+            throw new RuntimeException(
+                'Browser executable is not a file: ' . var_export($executable, true)
+                . '. Configure "executable" in the config of the selected browser in BROWSER.DEFINITIONS.'
+            );
+        }
+    }
+
+    /**
      * Describes one local session: api_url from buildApiUrl(), browser.config with port and profile dir.
+     *
+     * WHY ONE METHOD FOR LANES AND THE INTERACTIVE SESSION: the interactive session lease and the lane set
+     * both describe a local browser by port and profile dir. Building that description in one place keeps the
+     * api_url spelling and the browser.config layout identical for both - two copies are how localhost and
+     * 127.0.0.1 drifted apart before. Private: the lane set receives it as a closure from openLaneSet().
      *
      * WHY NO base_url: a local browser reaches the application the same way the server does, so the base
      * config's Mink base_url must stay in force.
@@ -509,10 +626,10 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * double-prepended into a broken "C:\...\C:\..." path and Chrome would fall back to the real default
      * profile.
      *
-     * {@inheritDoc}
-     * @see SupportsParallelLanesInterface::buildLaneConfigFragment()
+     * @param int    $port                Remote debugging port of the session
+     * @param string $userDataDirRelative Profile dir relative to the installation root
      */
-    public function buildLaneConfigFragment(int $port, string $userDataDirRelative): BrowserConfigFragment
+    private function buildConfigFragment(int $port, string $userDataDirRelative): BrowserConfigFragment
     {
         return new BrowserConfigFragment(
             self::buildApiUrl($port),
@@ -543,24 +660,20 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      * Returns the name of the interactive session's profile dir: "interactive<port>".
      *
      * WHY SEPARATE FROM interactiveProfileDirRelative(): reserveSession() creates the dir through
-     * BdtPaths::ensure(), which takes the segments rather than a finished path. It used to spell the name a
-     * second time for that call - exactly the create/delete pair that must never drift.
+     * BdtPaths::ensure(), which takes the segments rather than a finished path. Both reading this one method
+     * keeps the created and the deleted dir the same - a create/delete pair that must never drift.
      */
     private function interactiveProfileDirName(int $port): string
     {
-        return 'interactive' . $port;
+        return LocalChromeLeftoverReclaimer::INTERACTIVE_PROFILE_DIR_PREFIX . $port;
     }
 
     /**
-     * Supplies the interactive port band so reserveSession() searches the window the manager config defines.
+     * Returns the configured UXON property `port_band_interactive`, or its default `9201-9251`.
      *
-     * WHY HERE: the band is part of the local manager's configuration (its browser definition), and a
-     * remote manager has no ports at all, so coordinators read it from the manager instead of from
-     * app-config keys.
-     *
-     * {@inheritDoc}
-     *
-     * @see BrowserLaneConfigurationInterface::getPortBandInteractive()
+     * WHY A PUBLIC GETTER: it is the read accessor of a UXON property, the normal ExFace pairing with
+     * setPortBandInteractive(). Inside the manager, reserveSession() reads the band through it, so the default
+     * is applied in exactly one place.
      */
     public function getPortBandInteractive(): string
     {
@@ -568,11 +681,10 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     }
 
     /**
-     * Supplies the scheduled port band so RunParallel allocates its lane ports from the configured window.
+     * Returns the configured UXON property `port_band_scheduled`, or its default `9251-9300`.
      *
-     * {@inheritDoc}
-     *
-     * @see BrowserLaneConfigurationInterface::getPortBandScheduled()
+     * WHY A PUBLIC GETTER: the read accessor of a UXON property, paired with setPortBandScheduled(). openLaneSet()
+     * hands it to the run's lane set as the fallback band, so the default is applied in exactly one place.
      */
     public function getPortBandScheduled(): string
     {
@@ -588,17 +700,17 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
      */
     public function describe(): string
     {
-        return $this->describeForParallelLanes()
+        return $this->describeBrowserMode()
             . ', port ' . ($this->port ?? $this->configuredPort ?? self::DEFAULT_PORT);
     }
 
     /**
-     * Describes the browser mode without a port because a coordinator has no lane of its own.
+     * Describes the browser mode without a port - the common part of describe() and the lane set's banner value.
      *
-     * {@inheritDoc}
-     * @see BrowserLaneConfigurationInterface::describeForParallelLanes()
+     * WHY PRIVATE: only this manager formats its own mode; the lane set receives the finished text from
+     * openLaneSet() and adds its port band, so the banner never shows a driver port no lane uses.
      */
-    public function describeForParallelLanes(): string
+    private function describeBrowserMode(): string
     {
         return 'local Chrome, ' . ($this->resolveHeadless() ? 'headless' : 'visible');
     }
@@ -760,30 +872,10 @@ class LocalChromeManager extends AbstractBrowserManager implements BrowserTabCon
     }
 
     /**
-     * Treats any profile below the BDT profiles root as ours because deployments change its absolute path.
-     */
-    private function isOwnLeftover(string $commandLine, string $userDataDirAbsolute): bool
-    {
-        $foreignDir = $this->extractUserDataDir($commandLine);
-        if ($foreignDir === null) {
-            return false;
-        }
-        $marker = $this->profilesRootMarker(dirname($userDataDirAbsolute));
-        if ($marker === null) {
-            return false;
-        }
-        return str_contains($this->normalizeProcessPath($foreignDir), $marker);
-    }
-
-    /**
-     * Supplies the configured executable so coordinators and the shared reaper agree on the image name.
+     * Returns the configured UXON property `executable` as written in the configuration (relative or absolute).
      *
-     * WHY PUBLIC: RunTest and RunParallel no longer resolve the Chrome path themselves; they take it
-     * from their coordinator manager so the image name they sweep always matches what lanes launch.
-     *
-     * {@inheritDoc}
-     *
-     * @see BrowserLaneConfigurationInterface::getExecutable()
+     * WHY A PUBLIC GETTER: the read accessor of a UXON property, paired with setExecutable(). Inside the manager
+     * the executable check, the launch, the lane set and the reaper's image name all read it from here.
      */
     public function getExecutable(): ?string
     {

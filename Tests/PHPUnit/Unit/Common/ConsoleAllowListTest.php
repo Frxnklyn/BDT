@@ -379,8 +379,10 @@ class ConsoleAllowListTest extends TestCase
     }
 
     /**
-     * The scheduled command must pass the queue the scheduler sends it to - exactly as the queue decides,
-     * i.e. after `\` -> `/`. A stricter queue list would silently stop the nightly run.
+     * Every scheduled command must pass the queue the scheduler sends it to - exactly as the queue decides,
+     * i.e. after `\` -> `/`. A stricter queue list would silently stop the nightly run. That includes the
+     * `Behat init` the task runs first. Only the run commands take options, so only they are also checked
+     * with a `--browser` appended.
      */
     public function testTheScheduledCommandsPassTheQueue(): void
     {
@@ -389,8 +391,38 @@ class ConsoleAllowListTest extends TestCase
 
         foreach ($commands as $command) {
             $this->assertTrue(ConsoleCommandPolicy::isAllowedByQueue($command), 'Scheduled command refused: ' . $command);
-            $this->assertTrue(ConsoleCommandPolicy::isAllowedByQueue($command . ' --browser=azure-chrome'));
+            if (preg_match('#axenox\.BDT:Run(?:Test|Parallel)\b#', $command) === 1) {
+                $this->assertTrue(ConsoleCommandPolicy::isAllowedByQueue($command . ' --browser=azure-chrome'), 'Run command with --browser refused: ' . $command);
+            }
         }
+    }
+
+    /**
+     * The queue accepts `Behat init` only in its exact form, with either separator: init with options (even
+     * `--addApp`, which the feature-files console allows) and other Behat operations are refused. Appended
+     * commands are covered for every list by testEveryListRefusesInjectedOrForeignCommands().
+     */
+    #[DataProvider('queueInitCases')]
+    public function testTheQueueAcceptsOnlyTheExactBehatInit(string $command, bool $allowed): void
+    {
+        $this->assertSame($allowed, ConsoleCommandPolicy::isAllowedByQueue($command), json_encode($command, JSON_UNESCAPED_SLASHES));
+    }
+
+    /**
+     * Init forms the queue must accept or refuse.
+     */
+    public static function queueInitCases(): array
+    {
+        return [
+            'exact, slashes' => ['vendor/bin/action axenox.BDT:Behat init', true],
+            'exact, backslashes' => ['vendor\\bin\\action axenox.BDT:Behat init', true],
+            'with --addApp' => ['vendor/bin/action axenox.BDT:Behat init --addApp=my.APP', false],
+            'with another option' => ['vendor/bin/action axenox.BDT:Behat init --x=1', false],
+            'with a positional argument' => ['vendor/bin/action axenox.BDT:Behat init x', false],
+            'trailing space' => ['vendor/bin/action axenox.BDT:Behat init ', false],
+            'another Behat operation' => ['vendor/bin/action axenox.BDT:Behat run', false],
+            'without an operation' => ['vendor/bin/action axenox.BDT:Behat', false],
+        ];
     }
 
     /**

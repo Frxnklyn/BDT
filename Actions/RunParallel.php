@@ -2,6 +2,8 @@
 namespace axenox\BDT\Actions;
 
 use axenox\BDT\BDTApp;
+use axenox\BDT\Behat\BrowserManagers\BrowserLaneLeaseInterface;
+use axenox\BDT\Behat\BrowserManagers\BrowserLaneSetInterface;
 use axenox\BDT\Behat\BrowserManagers\BrowserManagerFactory;
 use axenox\BDT\Behat\BrowserManagers\BrowserManagerInterface;
 use axenox\BDT\Behat\BrowserManagers\SupportsParallelLanesInterface;
@@ -13,9 +15,7 @@ use axenox\BDT\Behat\Common\LaneNaming;
 use axenox\BDT\Behat\Common\ProcessOutputDrain;
 use axenox\BDT\Behat\Common\RunOptions;
 use axenox\BDT\Behat\Common\XdebugState;
-use axenox\BDT\Behat\Common\Traits\ChromeProfileReaperTrait;
 use axenox\BDT\Behat\Common\Traits\FeaturePathResolverTrait;
-use axenox\BDT\Behat\Common\Traits\PortProbingTrait;
 use axenox\BDT\Behat\Common\RunConstraintPresenter;
 use axenox\BDT\Behat\Common\RunLifecycle;
 use axenox\BDT\Behat\Common\RunLogDigest;
@@ -51,7 +51,7 @@ use exface\Core\CommonLogic\Debugger\LogBooks\MarkdownLogBook;
  * wall-clock was dictated by the unluckiest bucket rather than by the total workload.
  *
  * The queue fixes both. All matched features go into ONE ordered queue owned by the coordinator.
- * Each lane is a SLOT (fixed port, fixed lane config, fixed profile dir) that executes exactly ONE
+ * Each lane is a SLOT (fixed browser lane lease, fixed lane config) that executes exactly ONE
  * feature per Behat process; when that process exits, the slot takes the next feature from the
  * queue. Work therefore flows to whichever lane is free, so no lane idles while work remains.
  *
@@ -76,13 +76,13 @@ use exface\Core\CommonLogic\Debugger\LogBooks\MarkdownLogBook;
  * expected-count computation and finalization. So the only process that touches the run
  * row itself is this coordinator - it creates it, writes the expected scope, and finalizes
  * it. The worker only inserts run_feature / run_scenario / run_step children under the UID.
+ *
+ * WHY NO BROWSER KNOWLEDGE HERE: lane ports, profile dirs, browser reaping and the startup sweeps belong to
+ * the browser manager's lane set (SupportsParallelLanesInterface::openLaneSet()). This action only asks the
+ * set for lanes, resets a lane after each feature and closes the set at the end of the run.
  */
 class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
 {
-    // Port-band resolution and free-port probing shared with the interactive RunTest action,
-    // so the two execution paths can never drift apart in how they allocate Chrome ports.
-    use PortProbingTrait;
-    use ChromeProfileReaperTrait;
     use FeaturePathResolverTrait;
 
     // NOTE ON THE TOTAL (wall-clock) TIMEOUT PER FEATURE RUN: it is PARALLEL.WORKER_TIMEOUT_SECONDS, resolved
@@ -110,7 +110,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
     // How many CONSECUTIVE timeouts a lane may suffer before it is retired from the queue rotation.
     //
     // WHY A LANE CAN BE RETIRED AT ALL: after a timeout we cannot tell whether the FEATURE hung or
-    // the LANE itself is broken (a Chrome that never comes up on that port, a profile dir we cannot
+    // the LANE itself is broken (a browser that never comes up in that lane, lane resources we cannot
     // clear). The poison-feature policy handles the first case by never requeuing the feature, but
     // if the lane is the broken party it would keep accepting features and time out on each one,
     // burning the entire queue at one timeout per feature. Requiring several consecutive timeouts
@@ -119,27 +119,30 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
     // limit quickly and steps out so the remaining work goes to lanes that still function.
     private const LANE_MAX_CONSECUTIVE_TIMEOUTS = 2;
 
-    // Pause between killing a lane's orphan Chrome and removing its profile dir (see
-    // ChromeProfileReaperTrait::reapProfileDirQuietly()). Shorter than the interactive close-out's because a
-    // lane reap runs inside the drain loop between two features and must not hold the lane longer than needed.
-    private const LANE_REAP_SETTLE_MICROSECONDS = 500_000;
-
     // App-config keys for the parallel orchestration layer. Kept as constants so the reads in
     // resolveMaxWorkers()/resolveWorkerIdleTimeout() can never drift from config. Browser settings
-    // (executable, headless, port bands) are NOT here: they belong to the browser manager and are read
-    // through the coordinator manager created by BrowserManagerFactory.
+    // (executable, headless, port bands) are NOT here: they belong to the browser manager and its lane set.
     private const CFG_MAX_WORKERS = 'PARALLEL.MAX_WORKERS';
     private const CFG_WORKER_IDLE_TIMEOUT = 'PARALLEL.WORKER_IDLE_TIMEOUT_SECONDS';
 
-    // Per-project bdt_parallel.yml key for the SCHEDULED band. The override file itself (name,
-    // location, rationale) is owned by PortProbingTrait, shared with LocalChromeManager's interactive
-    // session (key port_band_interactive) - only the key differs per execution path.
-    private const OVERRIDE_KEY_SCHEDULED = 'port_band';
+    // File name prefix of every lane config in the installation root: written by writeLaneConfig() as
+    // <prefix><N>_<key>.yml and found again by deleteStaleLaneConfigs(), so both always mean the same files.
+    private const LANE_CONFIG_FILE_PREFIX = 'behat_scheduled_lane';
+
+    /**
+     * Minimum age (seconds) after which a lane config file of a dead run is deleted at the next start.
+     *
+     * WHY RUNPARALLEL'S OWN VALUE: lane configs are this action's artifacts, not the browser's. The only
+     * requirement is never to delete the file of a live concurrent run, i.e. the threshold must not be shorter
+     * than the longest a run may last (resolveLongestRunSeconds()). This is the fallback when that lifetime is
+     * unknown; it need not equal the browser's profile threshold.
+     */
+    private const LANE_CONFIG_STALE_AFTER_SECONDS = 6 * 3600;
+    private const SWEEP_LANE_CONFIGS = 'BDT lane config sweep';
 
     private ?RunLifecycle $lifecycle = null;
     private ?RunScope $scope = null;
     private (BrowserManagerInterface&SupportsParallelLanesInterface)|null $coordinatorManager = null;
-    private ?string $browserExecutable = null;
 
     /**
      * Seconds reserved before the granted lifetime for the close-out, so the coordinator ends the run
@@ -152,7 +155,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      * close-out (stage log digest, finalize the run row) in the clear, and the hard kill can no longer
      * land inside it.
      *
-     * WHY THIS SIZE: the close-out stops up to N lanes, reaps their Chrome trees and profile dirs,
+     * WHY THIS SIZE: the close-out stops up to N lanes, closes the lane set (frees every lane's browser),
      * stages the (byte-capped) on-disk worker-log digest and issues one DB finalize update. 120 s is
      * generous headroom for that even on a loaded host, while staying negligible next to any realistic
      * lifetime. It is NOT a lifetime and does not duplicate PARALLEL.WORKER_TIMEOUT_SECONDS - it bounds the
@@ -267,20 +270,14 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
     private $diagLog = null;
 
     /**
-     * Cross-process Chrome port reservations held for the whole fleet run, keyed by lane number.
+     * Lane config files this run wrote, keyed by lane - deleted by deleteLaneConfigs() in the close-out.
      *
-     * WHY ON THE INSTANCE AND NOT LOCAL TO runFleet(): a reservation must stay held from the moment the
-     * lane picks its port until every lane Chrome is gone, and it must be released on EVERY exit path of
-     * the fleet - the early abort when no lane could be set up, the normal end of the drain, and a throw
-     * from anywhere inside it. Only perform()'s finally sees all three, and it already owns the Chrome
-     * cleanup that must happen first. Keeping the handles here is what lets that one place release them.
+     * WHY ON THE INSTANCE: the files are written in runFleet() but must be deleted on every exit path, which
+     * only runCoordinator()'s finally sees (as with the lane set).
      *
-     * Each entry is the array returned by PortProbingTrait::reserveFreePort(); its 'handle' must stay
-     * OPEN, because closing it is exactly what drops the flock.
-     *
-     * @var array<int,array{port:int,handle:resource,lockPath:string}>
+     * @var array<int,string>
      */
-    private array $portReservations = [];
+    private array $laneConfigPaths = [];
 
     /**
      * Entry point: runs the coordinator (runCoordinator()) and presents a constraint as NOT RUN.
@@ -323,8 +320,10 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      */
     private function runCoordinator(TaskInterface $task): ResultInterface
     {
-        // Cleared so a NOT RUN message of this task never names the run UID of a previous task on this object.
+        // Cleared so a NOT RUN message of this task never names the run UID of a previous task on this object,
+        // and so the close-out never deletes the lane configs of a previous task's run.
         $this->lifecycle = null;
+        $this->laneConfigPaths = [];
         // Anchor the self-imposed deadline to the process START, not to $runStart. WHY HERE AND NOT
         // LATER: the run row is only created after the input checks, browser manager setup and scope
         // resolution, so a deadline measured from $runStart would over-count the time this coordinator
@@ -366,7 +365,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         BehatCommandBuilder::assertSelectorsSafe($tags, $featureArg, $suiteArg);
         $cwd = $this->getWorkbench()->getInstallationPath();
 
-        // --- Resolve the base config and the scope FIRST, before any browser, port, run row or Chrome work.
+        // --- Resolve the base config and the scope FIRST, before any browser, lane, run row or sweep work.
         // Each validates and fails loudly, so defaulting never degrades into a silently-wrong path
         // (never-guess is preserved). A missing root behat.yml stops the run here with the instruction to
         // run `Behat init` - the caller's step, which this action deliberately does not repeat. Refusing a
@@ -385,11 +384,11 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // It is never started: it only tells the coordinator which kind of browser the lanes will get, and
         // it is the one place the browser name is resolved for the run (--browser, else BROWSER.DEFAULT);
         // every lane config hands exactly that name to its Behat child. A browser without parallel lanes is
-        // refused there, before the run row exists (see createCoordinatorManager()). ---
+        // refused there, before the run row exists (see createCoordinatorManager()), and so is a configuration
+        // the lanes could not launch with (validateForLanes(), e.g. a missing executable). ---
         $coordinator = $this->createCoordinatorManager($browserName);
         $this->coordinatorManager = $coordinator;
-        $this->browserExecutable = $coordinator->getExecutable();
-        self::validateCoordinatorExecutable($this->browserExecutable, $cwd);
+        $coordinator->validateForLanes($cwd);
 
         // --- Step 1: open the run record (sole creator, so the workers can attach to its UID) ---
         // behat_command records WHAT this run executed. We store the coordinator's own resolved invocation
@@ -424,26 +423,31 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // trace leaves behind. Routing it through the single close-out below means every run, including
         // an empty one, states in its own log why it did nothing.
         $nothingToRun = false;
+        // The browser side of this run (lane resources, sweeps, end-of-run cleanup). NULL until opened, so the
+        // finally below only closes a set that exists.
+        $laneSet = null;
         try {
-            // Reclaim Chrome processes and profile dirs of runs that are provably no longer active. This is
-            // identity-based (the profile dir name carries its owning run UID), so it reclaims a fleet that
-            // crashed minutes ago - unlike the age-based sweep below, which cannot touch anything recent
-            // without risking a live run's browser. Both are needed: identity for lane profiles, age for
-            // everything we cannot attribute (interactive profiles, half-deleted leftovers).
+            // Opened inside the try for the same reason as the sweeps below.
+            $laneSet = $coordinator->openLaneSet($cwd, $behatConfig, $runUid);
+
+            // Reclaim browser processes and lane resources of runs that are provably no longer active
+            // (identity-based, only when the active runs are known) and of anything abandoned for long
+            // (age-based, always - but never younger than the longest a run may last, so a long concurrent
+            // run is not mistaken for abandoned). Which runs are active and how long a run may last is this
+            // action's knowledge (run table, granted lifetime); how to reclaim their leftovers is the lane set's.
             //
             // WHY INSIDE THE TRY: the run row already exists here. A throw from a sweep outside the try
             // would leave the row open and escape without the run UID; inside, it becomes a coordinator
             // error that is logged, finalized and reported with the UID like every other failure.
             $activeRunUids = $this->findActiveRunUids($runUid);
-            if ($activeRunUids !== null) {
-                foreach ($this->reapProfilesOfInactiveRuns($this->chromeProfilesRoot($cwd), $activeRunUids) as $line) {
-                    $this->getWorkbench()->getLogger()->info('BDT orphan run sweep: ' . $line);
-                    $this->runLog->addLine($line, 1, 'Run summary');
-                }
-            }
-            foreach ($this->reapStaleChromeProfiles($this->chromeProfilesRoot($cwd), 6 * 3600) as $line) {
-                $this->getWorkbench()->getLogger()->info('BDT stale profile sweep: ' . $line);
-                $this->runLog->addLine($line, 1, 'Run summary');
+            $longestRunSeconds = $this->resolveLongestRunSeconds();
+            $sweepEntries = array_merge(
+                $laneSet->sweepLeftovers($activeRunUids, $longestRunSeconds),
+                $this->deleteStaleLaneConfigs($cwd, max($longestRunSeconds ?? 0, self::LANE_CONFIG_STALE_AFTER_SECONDS))
+            );
+            foreach ($sweepEntries as $sweepEntry) {
+                $this->getWorkbench()->getLogger()->info($sweepEntry['sweep'] . ': ' . $sweepEntry['line']);
+                $this->runLog->addLine($sweepEntry['line'], 1, 'Run summary');
             }
 
             // --- Step 2: compute the full expected scope up front over ALL matched features ---
@@ -474,23 +478,18 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                 );
             } else {
                 // Lane count is still capped by the number of matched features - starting more lanes than
-                // there is work for would only allocate ports and profile dirs that never run anything.
+                // there is work for would only reserve lane resources that never run anything.
                 // Beyond that cap the features are NOT pre-assigned: they form one queue that the lanes
                 // pull from as they become free (see runFleet).
                 $maxWorkers   = $this->resolveMaxWorkers();
                 $workerCount  = max(1, min($maxWorkers, count($matchedFiles)));
 
-                // Resolve once before the banner: the YAML override is the same band the fleet uses.
-                $portBand = $this->resolvePortBand(
-                    $behatConfig,
-                    self::OVERRIDE_KEY_SCHEDULED,
-                    $coordinator->getPortBandScheduled(),
-                    BrowserManagerFactory::describeSetting($coordinator->getBrowserName(), 'port_band_scheduled')
-                );
                 // --- Step 4b: announce the resolved run configuration BEFORE any worker starts, so the
-                // user knows what to expect (how many workers will run, whether Chrome will be visible,
-                // and whether a debugger is in play). Purely informational - it changes no behaviour. ---
-                $banner = $this->buildStartupBanner($workerCount, $maxWorkers, count($matchedFiles), $portBand);
+                // user knows what to expect (how many workers will run, what browser the lanes get,
+                // and whether a debugger is in play). Purely informational - it changes no behaviour. The
+                // browser value comes from the lane set, which resolves its configuration (e.g. a port band
+                // override) here - before the first lane, so a broken one is a coordinator error. ---
+                $banner = $this->buildStartupBanner($workerCount, $maxWorkers, count($matchedFiles), $laneSet->describe());
                 $this->startupBanner = $banner;
                 $this->getWorkbench()->getLogger()->info($banner);
                 // Mirror the resolved configuration into the run-log so the DB record opens with the same
@@ -508,7 +507,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                 $dispatchDeadline = $this->maxRuntimeSeconds === null
                     ? null
                     : $this->performStart + $this->maxRuntimeSeconds - self::CLOSEOUT_BUDGET_SECONDS;
-                $failures = $this->runFleet($cwd, $behatConfig, $runUid, $portBand, $tags, $suiteArg, $matchedFiles, $workerCount, $banner, $dispatchDeadline);
+                $failures = $this->runFleet($cwd, $behatConfig, $runUid, $laneSet, $tags, $suiteArg, $matchedFiles, $workerCount, $banner, $dispatchDeadline);
             }
 
         } catch (\Throwable $e) {
@@ -516,25 +515,22 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
             // must run first so the run row is logged AND finalized on this path too. Re-thrown after.
             $coordinatorError = $e;
         } finally {
-            // WHY THE GUARD: this is the last line of defence against leaked Chrome trees. It must be
-            // impossible for it to be skipped - including by an exception from the logger it uses, which
-            // writes to a database that may be exactly what is broken. Housekeeping never propagates.
-            try {
-                $this->cleanupLaneChromes($cwd, $runUid);
-            } catch (\Throwable $e) {
-                $this->getWorkbench()->getLogger()->logException($e);
-            }
-            // Release the lane port reservations LAST - deliberately AFTER the lane Chromes are reaped.
-            // Releasing them first would let another run claim a port whose Chrome we are still killing;
-            // that run would then meet our dying browser on its port, refuse to kill a foreign process
-            // and fail - trading our clean shutdown for someone else's lost lane. This is the ONLY place
-            // reservations are released for a completed fleet, which is why it sits in the finally: an
+            // WHY THE GUARD: this is the last line of defence against leaked browsers and held lane
+            // reservations. close() promises never to throw (it frees every lane's browser resources first and
+            // only then gives back the lane reservations - see BrowserLaneSetInterface::close()); the guard
+            // keeps a broken promise - or the logger it uses, which writes to a database that may be exactly
+            // what is broken - from skipping the close-out. Housekeeping never propagates. This is the ONLY
+            // place the lanes are given back for a completed fleet, which is why it sits in the finally: an
             // early abort inside runFleet() and a coordinator throw both pass through here.
             try {
-                $this->releaseLanePortReservations();
+                if ($laneSet !== null) {
+                    $laneSet->close();
+                }
             } catch (\Throwable $e) {
                 $this->getWorkbench()->getLogger()->logException($e);
             }
+            // After the lane set: the browsers that read these files are gone. Never throws.
+            $this->deleteLaneConfigs();
         }
 
         // --- Single close-out: stage the run-log digest, then finalize exactly once. ---
@@ -671,15 +667,15 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      * WHY BEFORE THE RUN ROW: a remote browser cannot serve parallel lanes (all lanes would share one
      * browser, close each other's tabs and log each other out), and that must stop the run before a run
      * record exists that would have to be closed as failed. Capability, not class name, decides: only a
-     * manager that owns its browser process supports lanes.
+     * manager that implements SupportsParallelLanesInterface supports lanes.
      *
      * WHY A CONSTRAINT AND NOT AN ERROR: nothing is broken - this browser simply cannot run what was asked.
      * The message names the alternatives (RunTest, or the configured browsers that do support lanes), and
      * the web console shows it as a NOT RUN message instead of a stack trace.
      *
      * WHY ONLY THE BROWSER NAME: the coordinator is built from the selected definition alone, with no
-     * runtime overrides. Its executable is the one the lanes use, so validateCoordinatorExecutable() checks
-     * exactly what will be launched.
+     * runtime overrides. Its configuration is the one the lanes use, so validateForLanes() checks exactly
+     * what will be launched.
      *
      * @param string|null $browserName --browser value, NULL for BROWSER.DEFAULT
      * @return BrowserManagerInterface&SupportsParallelLanesInterface
@@ -761,11 +757,22 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      *
      * Why imports the base instead of duplicating it: the lane sits in the same directory as
      * the base config, so "imports: [behat.yml]" resolves relatively and %paths.base% stays
-     * the same as a normal run. The lane only ADDS the per-worker overrides (the browser node: name, port
-     * and isolated user_data_dir) plus the run_uid binding for attach-mode.
+     * the same as a normal run. The lane only ADDS the per-worker overrides (the browser node the lane
+     * lease describes, e.g. name, port and isolated user_data_dir) plus the run_uid binding for attach-mode.
      *
      * WHY THE SHARED BUILDER: interactive and lane configs must use the same browser settings and
      * serializer; hand-written lane YAML previously required every setting to be maintained twice.
+     *
+     * WHY THE LEASE'S getConfigFileKey() IS IN THE FILE NAME: two RunParallel runs at the same time (two
+     * coordinators, or a manual run next to the scheduled one) both have a lane 1. With a name made of the lane
+     * number alone both would write the SAME behat_scheduled_lane1.yml, so a feature of one run could start with
+     * the other run's run_uid and browser port. BrowserLeaseInterface::getConfigFileKey() promises a key that is
+     * unique among all live sessions of this installation and stable for the life of the lease (for a local
+     * browser: the locked port), so behat_scheduled_lane<N>_<key>.yml is never shared; the lane number
+     * stays in front so an operator still sees which lane a file belongs to.
+     *
+     * WHY THE PATH IS RECORDED BEFORE THE WRITE: the close-out deletes this run's lane configs
+     * (deleteLaneConfigs()); a write that fails halfway must not leave a file nobody deletes.
      *
      * NOTE: the run_uid placement below must match your CURRENT DatabaseFormatterExtension
      * config schema (top-level scalars next to the browser node).
@@ -774,7 +781,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         string $workingDir,
         int $lane,
         string $runUid,
-        int $port,
+        BrowserLaneLeaseInterface $laneLease,
         string $importConfigName = BdtPaths::BEHAT_CONFIG_FILE_NAME
     ): string {
         // Per-lane unique identity passed DOWN to the worker. Two workers may run scenarios that
@@ -782,47 +789,115 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // a per-lane suffix concurrent workers sharing a role collide on optimistic locking. We
         // only GENERATE and PASS this lane_id - setupUser namespaces the provisioned user with it.
         $laneId = LaneNaming::laneId($runUid, $lane);
-        // Per-run, per-lane profile dir. RATIONALE: the name is prefixed with the run UID so no two
-        // runs ever share a profile directory. A fixed "laneN" was reused across runs, and because the
-        // scheduled fleet runs as NT AUTHORITY\SYSTEM while interactive/web runs run as a different
-        // account (e.g. SDREXF2\wampuser), a later run would open a laneN profile that an earlier run of
-        // a DIFFERENT Windows account had created. Chrome then could not decrypt that profile's
-        // DPAPI-protected state (encrypted under the other account's key) and could not acquire the
-        // per-profile ProcessSingleton lock (Windows sharing violation, error 32), so it aborted on
-        // launch and every login failed. A run-scoped directory guarantees each launch gets a clean
-        // profile created and owned by the account actually running the fleet.
-        //
-        // IMPORTANT: the config value must stay RELATIVE - the local manager prepends getcwd().
-        // An absolute path would be double-prepended and make Chrome fall back to the real default
-        // profile. It is DERIVED from the absolute path rather than rebuilt by hand: two independent
-        // constructions of the same path are exactly how the reapers drifted away from the profile
-        // dir they were supposed to clean up.
-        $userDataDirAbsolute = $this->laneProfileDir($workingDir, $runUid, $lane);
-        $userDataDirRelative = ltrim(substr($userDataDirAbsolute, strlen($workingDir)), DIRECTORY_SEPARATOR);
-        $this->ensureLaneProfileDir($workingDir, $runUid, $lane);
 
-        // Lane file uses a per-lane name and is overwritten each run - durable truth lives in
-        // the DB, so we deliberately do not accumulate lane files.
-        $laneConfigPath = $workingDir . DIRECTORY_SEPARATOR . 'behat_scheduled_lane' . $lane . '.yml';
+        // Durable truth lives in the DB; the file only lives as long as the run (see deleteLaneConfigs()).
+        $laneConfigPath = $workingDir . DIRECTORY_SEPARATOR
+            . self::LANE_CONFIG_FILE_PREFIX . $lane . '_' . $laneLease->getConfigFileKey() . '.yml';
+        $this->laneConfigPaths[$lane] = $laneConfigPath;
 
         $extensions = GeneratedBehatConfig::buildExtensions(
-            $this->coordinatorManager->buildLaneConfigFragment($port, $userDataDirRelative),
+            $laneLease->getConfigFragment(),
             $runUid,
             $laneId
         );
         return GeneratedBehatConfig::write(
             $laneConfigPath,
             $importConfigName,
-            'AUTO-GENERATED lane config - overwritten every run. Do not edit by hand.',
+            'AUTO-GENERATED lane config of one run - deleted when the run ends. Do not edit by hand.',
             $extensions
         );
+    }
+
+    /**
+     * Deletes lane config files that a coordinator left behind when it was killed before its close-out.
+     *
+     * WHY: deleteLaneConfigs() runs in the close-out, which a hard-killed coordinator never reaches; without
+     * this, each such run would leave one file per lane in the installation root forever. The glob also catches
+     * the old names behat_scheduled_lane<N>.yml, which nothing writes any more.
+     *
+     * WHY BY AGE: a lane config is written when its run starts and read by every feature of that run, so a
+     * concurrent live run's file may be as old as that run. The caller passes a threshold never shorter than a
+     * run may last (max(resolveLongestRunSeconds(), LANE_CONFIG_STALE_AFTER_SECONDS)). It runs before this run
+     * writes its own files, so those are never touched.
+     *
+     * WHY ONLY NAMES THIS CODE WRITES: the installation root may hold hand-written files with a similar name
+     * (e.g. a debugging copy). Only "<prefix><digits>_<key>.yml" (key alphabet as BrowserLeaseInterface::
+     * getConfigFileKey() promises) and the legacy "<prefix><digits>.yml" are considered; anything else is kept.
+     *
+     * WHY IT NEVER THROWS: housekeeping must not be the reason a run refuses to start. Every deleted file and
+     * every failure is returned as a line, as the sweeps do, for the logger and the run log.
+     *
+     * @param string $workingDir    Installation root (where the lane configs are written)
+     * @param int    $maxAgeSeconds Files untouched for longer than this are deleted
+     * @return array<int,array{sweep:string,line:string}>
+     */
+    private function deleteStaleLaneConfigs(string $workingDir, int $maxAgeSeconds): array
+    {
+        $entries = [];
+        try {
+            $now = time();
+            $ownName = '/^' . preg_quote(self::LANE_CONFIG_FILE_PREFIX, '/') . '\\d+(?:_[A-Za-z0-9_-]+)?\\.yml$/D';
+            foreach (glob($workingDir . DIRECTORY_SEPARATOR . self::LANE_CONFIG_FILE_PREFIX . '*.yml') ?: [] as $file) {
+                if (preg_match($ownName, basename($file)) !== 1) {
+                    continue;
+                }
+                $mtime = @filemtime($file);
+                if (! is_file($file) || $mtime === false || ($now - $mtime) <= $maxAgeSeconds) {
+                    continue;
+                }
+                $line = @unlink($file) || ! is_file($file)
+                    ? 'Removed abandoned lane config ' . $file
+                    : 'WARNING: could not remove abandoned lane config ' . $file;
+                $entries[] = ['sweep' => self::SWEEP_LANE_CONFIGS, 'line' => $line];
+            }
+        } catch (\Throwable $e) {
+            // Documented boundary (see docblock): reported like a sweep failure, never thrown.
+            $entries[] = ['sweep' => self::SWEEP_LANE_CONFIGS, 'line' => 'WARNING: lane config sweep failed: ' . $e->getMessage()];
+            try {
+                $this->getWorkbench()->getLogger()->logException($e);
+            } catch (\Throwable $ignored) {
+                // The logger's database may be what is broken; the returned line still reaches the run log.
+            }
+        }
+        return $entries;
+    }
+
+    /**
+     * Deletes the lane config files this run wrote - part of the close-out, after the lane set is closed.
+     *
+     * WHY: each run's lane configs have unique names (see writeLaneConfig()), so nothing overwrites them any
+     * more; without deleting them every run would leave one file per lane in the installation root.
+     *
+     * WHY IT NEVER THROWS: it runs in runCoordinator()'s finally, where a throw would mask the run's real
+     * outcome. A file that cannot be deleted is reported (logger guarded) and left; a later run never reads it,
+     * because its own lane configs carry its own locked ports.
+     */
+    private function deleteLaneConfigs(): void
+    {
+        $leftOver = [];
+        foreach ($this->laneConfigPaths as $path) {
+            if (is_file($path) && ! @unlink($path) && is_file($path)) {
+                $leftOver[] = $path;
+            }
+        }
+        $this->laneConfigPaths = [];
+        if ($leftOver === []) {
+            return;
+        }
+        try {
+            $this->getWorkbench()->getLogger()->warning(
+                'BDT parallel cleanup: could not delete lane config file(s) ' . implode(', ', $leftOver)
+            );
+        } catch (\Throwable $ignored) {
+            // Documented boundary (see docblock): the logger's database may be what is broken.
+        }
     }
 
     /**
      * Resolves the maximum worker count from app config.
      *
      * Why config-driven: the sensible parallelism level depends on the host (CPU/RAM, number of
-     * Chrome instances it can host). Keeping it in app config lets ops tune it without code
+     * browser instances it can host). Keeping it in app config lets ops tune it without code
      * changes. There is deliberately NO user-pool ceiling - users are provisioned per role at
      * run-time, so the real cap is simply this value vs. the number of features.
      */
@@ -838,23 +913,26 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
 
     /**
      * Builds the human-readable startup banner that sets the user's expectation before any worker
-     * starts: how many workers will actually run (and why, vs. the configured maximum), whether
-     * Chrome will be visible or headless, and whether the coordinator itself is running under a
-     * debugger.
+     * starts: how many workers will actually run (and why, vs. the configured maximum), what browser
+     * the lanes get (e.g. visible or headless, and their port band), and whether the coordinator itself
+     * is running under a debugger.
      *
      * The banner is purely informational - it changes no behaviour. Its whole job is to make an
      * unattended-looking run self-explanatory: a user who launched N=4 but sees "1 worker" instantly
      * knows there was only one matched feature, and a user debugging locally is reminded that fleet
      * workers ALWAYS run with the debugger off and (by default) headless, so they should use the
-     * non-parallel single-worker path to actually step through a browser. The resolved band is shared
-     * with the fleet so a project override is not misreported.
+     * non-parallel single-worker path to actually step through a browser.
      *
-     * @param int $workerCount    The fleet size that will actually run
-     * @param int $maxWorkers      The configured PARALLEL.MAX_WORKERS ceiling
-     * @param int $matchedFeatures The number of feature files the tag filter matched
-     * @param int[] $portBand       The resolved scheduled port range
+     * WHY THE BROWSER LINE IS PASSED IN: it comes from the run's lane set (BrowserLaneSetInterface::describe()),
+     * the same object that reserves the lanes, so a project override of e.g. the port band is not misreported
+     * and the action needs no knowledge of the kind of browser.
+     *
+     * @param int    $workerCount        The fleet size that will actually run
+     * @param int    $maxWorkers         The configured PARALLEL.MAX_WORKERS ceiling
+     * @param int    $matchedFeatures    The number of feature files the tag filter matched
+     * @param string $browserDescription The lane set's description of the lanes' browser
      */
-    private function buildStartupBanner(int $workerCount, int $maxWorkers, int $matchedFeatures, array $portBand): string
+    private function buildStartupBanner(int $workerCount, int $maxWorkers, int $matchedFeatures, string $browserDescription): string
     {
         $debuggerActive = XdebugState::isDebuggerActive();
 
@@ -869,7 +947,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
             '===== BDT parallel run configuration =====',
             'Lanes:    ' . $workerCount . ' (' . $reason . ')',
             'Features: ' . $matchedFeatures . ' queued, dispatched one per worker process as lanes free up',
-            'Chrome:   ' . $this->coordinatorManager->describeForParallelLanes() . ', lanes on ports ' . $portBand[0] . '-' . $portBand[1],
+            'Browser:  ' . $browserDescription,
             'Lifetime: ' . $this->describeLifetimeForBanner(),
         ];
         if ($debuggerActive) {
@@ -904,26 +982,6 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         $stopAt = $this->maxRuntimeSeconds - self::CLOSEOUT_BUDGET_SECONDS;
         return $this->maxRuntimeSeconds . ' s granted (close-out reserved ' . self::CLOSEOUT_BUDGET_SECONDS
             . ' s; stop dispatching and kill lanes at +' . $stopAt . ' s from process start)';
-    }
-
-    /**
-     * Makes sure a lane's Chrome profile dir exists immediately before a worker is launched into it.
-     *
-     * WHY IT IS NEEDED PER FEATURE AND NOT ONLY PER LANE: writeLaneConfig() creates the dir once when
-     * the slot is set up (through this method), but the lane reap DELETES it after every feature run -
-     * deliberately, so the next feature in that slot cannot inherit a locked ProcessSingleton file or a
-     * half-written profile from the previous one. Without recreating it here, every feature after the
-     * first in a lane would launch Chrome against a missing directory.
-     *
-     * @param string $workingDir Installation root (same base writeLaneConfig() built the profile under)
-     * @param string $runUid     UID of the run owning the lane
-     * @param int    $lane       Lane number
-     * @throws RuntimeException if the directory cannot be created
-     */
-    private function ensureLaneProfileDir(string $workingDir, string $runUid, int $lane): void
-    {
-        // BdtPaths::ensure() is the one "create, tolerate a concurrent creator, fail loudly" implementation.
-        BdtPaths::ensure($workingDir, ...$this->laneProfileSegments($runUid, $lane));
     }
 
     /**
@@ -1051,9 +1109,10 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
     }
 
     /**
-     * Terminates a lane the drain loop has given up on (idle hang or total-timeout), reaps its
-     * detached Chrome tree and closes its log. Centralized so the idle-timeout and the wall-clock
-     * timeout paths kill a lane identically instead of duplicating the stop/reap/log sequence.
+     * Terminates a lane the drain loop has given up on (idle hang or total-timeout), resets its lane
+     * lease (which frees the browser the worker left behind) and closes its log. Centralized so the
+     * idle-timeout, the wall-clock timeout and the deadline paths kill a lane identically instead of
+     * duplicating the stop/reset/log sequence.
      *
      * The caller is responsible for setting $failures[$lane] and removing the lane from the active
      * set - this method only performs the teardown and the accompanying log lines.
@@ -1063,9 +1122,9 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      * @param resource $laneLog The lane's open log handle.
      * @param resource|null $diagLog The coordinator diagnostic log handle.
      * @param string   $reason  Human-readable reason, reused verbatim in both logs.
-     * @param string   $cwd     Run working dir (base of the lane profile dir).
+     * @param BrowserLaneLeaseInterface $laneLease The lane's browser lease, reset after the worker is stopped.
      */
-    private function killHungLane(int $lane, Process $process, $laneLog, $diagLog, string $reason, string $cwd, string $runUid): void
+    private function killHungLane(int $lane, Process $process, $laneLog, $diagLog, string $reason, BrowserLaneLeaseInterface $laneLease): void
     {
         // File-based logging first: it does not depend on the database and therefore cannot fail while
         // the DB is unavailable (a full PRIMARY filegroup, a lock, a dropped connection).
@@ -1075,17 +1134,17 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // WHY RECLAMATION COMES BEFORE LOGGING: the workbench logger writes to the database. When the
         // database cannot accept writes - as happened when the PRIMARY filegroup ran full - that call
         // THROWS, and everything after it in this method is skipped. Previously that meant the detached
-        // Chrome tree was never killed and its profile dir never removed, for every lane that timed out,
+        // browser was never killed and its lane resources never reclaimed, for every lane that timed out,
         // on every run. Freeing OS resources must never be gated on our ability to record that we did.
         $process->stop(0); // SIGKILL-equivalent; release the slot immediately
         try {
-            // Kill the DETACHED Chrome tree this worker left behind and drop its profile dir NOW, while
-            // the coordinator is still alive - an all-timeout run may never reach the end-of-run backstop.
-            // The reap never throws; building the path can (BdtPaths refuses an invalid segment), and
-            // that must not abort the drain loop for the other lanes - the failure goes to the diag log.
-            $this->reapLaneProfile($lane, $cwd, $runUid);
+            // Free the DETACHED browser this worker left behind NOW, while the coordinator is still alive -
+            // an all-timeout run may never reach the end-of-run close of the lane set. resetAfterFeature()
+            // promises never to throw; the guard keeps a broken implementation from aborting the drain loop
+            // for the other lanes - the failure goes to the diag log.
+            $laneLease->resetAfterFeature();
         } catch (\Throwable $e) {
-            $this->writeRunLog($diagLog, 'DIAG drain: lane ' . $lane . ' profile reap failed: ' . $e->getMessage());
+            $this->writeRunLog($diagLog, 'DIAG drain: lane ' . $lane . ' lane reset failed: ' . $e->getMessage());
         }
         $this->finishLaneLog($laneLog);
 
@@ -1107,9 +1166,9 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      * sequential drain - not workerCount, not the port band, not Process::start() - was the measured
      * cap that pinned real concurrency to a 2-wide pipeline. The structure is therefore:
      *
-     *   Phase A - slot setup: allocate one port and write one lane config per lane, ONCE. A slot is
-     *             durable for the whole run: same port, same lane config, same profile dir, reused by
-     *             every feature that lane executes.
+     *   Phase A - slot setup: reserve one browser lane and write one lane config per lane, ONCE. A slot is
+     *             durable for the whole run: same lane lease (e.g. same port and profile dir) and same lane
+     *             config, reused by every feature that lane executes.
      *   Phase B - queue drain: fill every free slot with the next feature from the queue, then poll ALL
      *             running processes in a round-robin loop, reading each one's incremental output
      *             non-blockingly. When a process exits, its slot is released and IMMEDIATELY refilled
@@ -1133,7 +1192,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      * attach-mode child rows. Failures are recorded WITHOUT aborting the run, so finalize still happens
      * once; the caller then throws if any were recorded.
      *
-     * @param int[]    $portBand    Resolved scheduled port range, shared with the startup banner
+     * @param BrowserLaneSetInterface $laneSet The run's lane set; lanes are reserved from it, the caller closes it
      * @param string|null $suite    --suite value, passed to every worker so Behat runs the feature in that suite only
      * @param string[] $queue       All matched feature files, executed in this order as lanes free up
      * @param int      $workerCount Number of lane slots to set up
@@ -1150,7 +1209,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         string $cwd,
         string $behatConfig,
         string $runUid,
-        array $portBand,
+        BrowserLaneSetInterface $laneSet,
         ?string $tags,
         ?string $suite,
         array $queue,
@@ -1158,10 +1217,8 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         string $banner = '',
         ?float $dispatchDeadline = null
     ): array {
-        [$portStart, $portEnd] = $portBand;
         $timeout = BdtConfig::resolveWorkerTimeout($this->getWorkbench());
         $idleTimeout = $this->resolveWorkerIdleTimeout();
-        $heldPorts = [];
         // Import the base config by its real filename so the lane import matches even on
         // case-sensitive systems instead of assuming "behat.yml".
         $importConfigName = basename($behatConfig);
@@ -1188,43 +1245,39 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         $allFeatureKeys = array_map(fn(string $file): string => $this->featureKeyFromPath($file), $queue);
         $failures = [];
 
-        // --- Phase A - slot setup. A port and a lane config are allocated ONCE per lane and then reused
-        // by every feature that lane runs. Doing this per feature instead would re-scan the port band
-        // hundreds of times and, worse, let a lane's Chrome port drift mid-run. A lane that cannot be set
-        // up (exhausted band, unwritable config) is simply not opened; the run continues on the lanes
-        // that could be, and the queue redistributes itself over them automatically. ---
+        // --- Phase A - slot setup. A lane lease and a lane config are set up ONCE per lane and then reused
+        // by every feature that lane runs. Doing this per feature instead would re-reserve browser resources
+        // hundreds of times and, worse, let a lane's browser (e.g. its port) drift mid-run. A lane that cannot
+        // be set up (no free browser resource, unwritable config) is simply not opened; the run continues on
+        // the lanes that could be, and the queue redistributes itself over them automatically. ---
         $laneConfigs = [];
-        $lanePorts   = [];
+        $laneLeases  = [];
         for ($lane = 1; $lane <= $workerCount; $lane++) {
+            $laneLease = null;
             try {
-                // RESERVE the port across processes instead of merely probing it. A bare probe only
-                // deconflicts lanes inside THIS coordinator (the in-memory $heldPorts list): between
-                // picking a port here and the worker's Chrome actually binding it there are seconds
-                // (lane config write, worker spawn, Behat container boot, local Chrome launch). In that window any
-                // independent run sharing the band - a second coordinator, or an interactive RunTest if
-                // the bands were ever aligned - probes the same port, sees it free and takes it too. Both
-                // then launch Chrome on it: the loser is not silent, but it costs a lane, because
-                // the local manager refuses to kill the foreign browser and fails the run instead. The flock
-                // taken here keeps the port ours from selection until the close-out releases it, which is
-                // well past the moment Chrome binds it.
-                $reservation = $this->reserveFreePort($portStart, $portEnd, $heldPorts);
-                $port = $reservation['port'];
-                // Recorded on the instance BEFORE anything else can throw, so no reservation can ever be
-                // won and then leaked without a release. See $portReservations for why not a local.
-                $this->portReservations[$lane] = $reservation;
-                $heldPorts[] = $port;
-                $laneConfigs[$lane] = $this->writeLaneConfig($cwd, $lane, $runUid, $port, $importConfigName);
-                $lanePorts[$lane]   = $port;
-                $this->writeRunLog($diagLog, sprintf('DIAG setup: lane %d ready on port %d (reserved)', $lane, $port));
+                // The lane set reserves the lane's browser resources across processes (for a local browser a
+                // port locked until the set is closed, and the lane's profile dir), so no independent run can
+                // take them between this moment and the worker's browser actually using them.
+                $laneLease = $laneSet->reserveLane($lane);
+                $laneConfigs[$lane] = $this->writeLaneConfig($cwd, $lane, $runUid, $laneLease, $importConfigName);
+                $laneLeases[$lane]  = $laneLease;
+                $this->writeRunLog($diagLog, sprintf('DIAG setup: lane %d ready on %s (reserved)', $lane, $laneLease->describe()));
             } catch (\Throwable $e) {
                 // Not fatal on its own: fewer lanes means a slower run, not a wrong one, because the
                 // queue is not pre-assigned to lanes. Only the total loss of ALL lanes is fatal (below).
-                // Release this lane's reservation right here if it had already been won (i.e. the failure
-                // came from writeLaneConfig, not from the band): a lane that will never run must not keep
-                // a port locked away from other runs for the rest of the fleet's lifetime. The port stays
-                // in $heldPorts so THIS coordinator does not immediately reuse a port whose lane setup
-                // just proved problematic.
-                $this->releaseLanePortReservations($lane);
+                // Give this lane back right here if it had already been reserved (i.e. the failure came from
+                // writeLaneConfig, not from the lane set): a lane that will never run must not keep its
+                // reservation away from other runs for the rest of the fleet's lifetime. A failed
+                // reserveLane() has already given back whatever it took.
+                if ($laneLease !== null) {
+                    try {
+                        $laneLease->release();
+                    } catch (\Throwable $releaseError) {
+                        // Documented boundary: the lane setup error below is the one that matters; a failed
+                        // release must not abort the setup of the other lanes. It goes to the file-based log.
+                        $this->writeRunLog($diagLog, 'DIAG setup: lane ' . $lane . ' could not be given back: ' . $releaseError->getMessage());
+                    }
+                }
                 $this->writeRunLog($diagLog, 'DIAG setup: lane ' . $lane . ' unavailable: ' . $e->getMessage());
                 $this->getWorkbench()->getLogger()->warning('BDT parallel: lane ' . $lane . ' could not be set up: ' . $e->getMessage());
             }
@@ -1313,9 +1366,9 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                 $seq++;
                 $logHandle = null;
                 try {
-                    // The previous feature in this slot had its profile dir removed by reapLaneProfile(),
-                    // so recreate it before Chrome is launched into it again.
-                    $this->ensureLaneProfileDir($cwd, $runUid, $lane);
+                    // The previous feature in this slot was cleaned up by resetAfterFeature() (for a local
+                    // browser: its profile dir removed), so the lane is prepared again before the next browser.
+                    $laneLeases[$lane]->prepareForFeature();
 
                     $cmd     = BehatCommandBuilder::build($laneConfigs[$lane], $suite, $tags, $feature);
                     $logName = $this->workerLogName($lane, $seq, $feature);
@@ -1323,7 +1376,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                     // Open the worker log BEFORE start() so a failure to open it cannot leave an orphan
                     // running worker with nowhere to stream its output.
                     $logHandle = $this->lifecycle->openLogFile($logDir, $logName);
-                    $this->writeRunLog($logHandle, '===== Lane ' . $lane . ' (port ' . $lanePorts[$lane] . ') feature ' . $feature . ' =====');
+                    $this->writeRunLog($logHandle, '===== Lane ' . $lane . ' (' . $laneLeases[$lane]->describe() . ') feature ' . $feature . ' =====');
 
                     // Drive Symfony Process directly so the drain can poll all lanes concurrently. The
                     // worker environment is the parent environment with the Xdebug DEBUGGER forced OFF
@@ -1370,12 +1423,12 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                     // when the worker ends (see RunLogDigest::appendWorkerOutcome).
                     $this->runLog?->addSection($section);
                     $this->runLog?->addLine('Feature: ' . MarkdownDataType::escapeCodeInline($this->featureRelativePath($feature)), 1, $section);
-                    $this->runLog?->addLine('Lane: ' . $lane . ' (port ' . $lanePorts[$lane] . ')', 1, $section);
+                    $this->runLog?->addLine('Lane: ' . $lane . ' (' . $laneLeases[$lane]->describe() . ')', 1, $section);
 
                     $this->writeRunLog($diagLog, sprintf(
-                        'DIAG launch: lane %d port %d feature %s - Process::start() returned in %.1f ms (%.1f s into run, %d/%d dispatched, %d queued)',
+                        'DIAG launch: lane %d %s feature %s - Process::start() returned in %.1f ms (%.1f s into run, %d/%d dispatched, %d queued)',
                         $lane,
-                        $lanePorts[$lane],
+                        $laneLeases[$lane]->describe(),
                         $feature,
                         $callMs,
                         microtime(true) - $launchStartWall,
@@ -1484,7 +1537,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                     ProcessOutputDrain::drain($process, $slotLog[$lane]);
                     $reason = 'killed at coordinator deadline before the launcher timeout (feature was still running)';
                     $this->recordFailure($failures, $lane, $feature, $slotLogName[$lane], $reason);
-                    $this->killHungLane($lane, $process, $slotLog[$lane], $diagLog, $reason, $cwd, $runUid);
+                    $this->killHungLane($lane, $process, $slotLog[$lane], $diagLog, $reason, $laneLeases[$lane]);
                     RunLogDigest::appendWorkerOutcome($this->runLog, $logDir, $slotSection[$lane], $slotLogName[$lane], $reason);
                     unset(
                         $slotProcess[$lane], $slotLog[$lane], $slotLogName[$lane], $slotFeature[$lane],
@@ -1535,9 +1588,9 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                 if ($killReason !== null) {
                     $feature = $slotFeature[$lane];
                     $this->recordFailure($failures, $lane, $feature, $slotLogName[$lane], $killReason);
-                    // Unchanged teardown: stop the worker, reap its detached Chrome tree, drop the profile
-                    // dir, close the log - in that order, resources before any DB-backed logging.
-                    $this->killHungLane($lane, $process, $slotLog[$lane], $diagLog, $killReason, $cwd, $runUid);
+                    // Unchanged teardown: stop the worker, reset the lane lease (kill the detached browser, drop
+                    // its lane resources), close the log - in that order, resources before any DB-backed logging.
+                    $this->killHungLane($lane, $process, $slotLog[$lane], $diagLog, $killReason, $laneLeases[$lane]);
                     // killHungLane has closed the worker log, so its partial output is flushed and safe
                     // to parse into the run-log now.
                     RunLogDigest::appendWorkerOutcome($this->runLog, $logDir, $slotSection[$lane], $slotLogName[$lane], $killReason);
@@ -1609,12 +1662,12 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
                     // worker-level failure if any (crash/signal); a normal exit (0/1) passes null, so the
                     // section still records the Behat summary from the output.
                     RunLogDigest::appendWorkerOutcome($this->runLog, $logDir, $slotSection[$lane], $slotLogName[$lane], $workerError);
-                    // On a clean exit the worker's own local manager already stopped Chrome, so this
-                    // usually just removes the profile dir; on a crash/signal it also kills the orphan.
-                    // It runs after EVERY feature, not only at the end of the lane, because the next
-                    // feature reuses this same profile dir and must not inherit a live Chrome, a held
-                    // ProcessSingleton lock or a half-written profile from the previous one.
-                    $this->reapLaneProfile($lane, $cwd, $runUid);
+                    // On a clean exit the worker's own browser manager usually already stopped its browser, so
+                    // this mostly just cleans up the lane; on a crash/signal it also kills the orphan. It runs
+                    // after EVERY feature, not only at the end of the lane, because the next feature reuses
+                    // this same lane and must not inherit a live browser or half-written state from the
+                    // previous one. Never throws (see BrowserLaneLeaseInterface::resetAfterFeature()).
+                    $laneLeases[$lane]->resetAfterFeature();
 
                     // A worker that exited on its own proves the lane still works, so clear its timeout
                     // strike count and return it to the pool for the next queued feature.
@@ -1684,35 +1737,25 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
     }
 
     /**
-     * Releases the cross-process port reservations taken in runFleet()'s lane setup.
+     * Returns the longest a run may own lane resources: the granted lifetime plus RUN_START_MARGIN_SECONDS,
+     * rounded up - or NULL when the lifetime is unknown.
      *
-     * WHY IT NEVER THROWS: it runs in perform()'s finally, so a failure here must never mask the real run
-     * error. releaseReservation() is itself tolerant of an already-released or malformed reservation, so
-     * the two call sites (per-lane on a setup failure, then the sweep at close-out) cannot conflict - the
-     * second call simply finds nothing left to release.
-     *
-     * WHY UNSET AND NOT JUST RELEASE: leaving a released reservation in the array would let a later sweep
-     * hand an already-closed handle to releaseReservation() and make double-release look like a bug in
-     * the logs. Removing the entry keeps "present" and "held" the same thing.
-     *
-     * @param int|null $lane Release only this lane's reservation, or ALL of them when NULL
+     * WHY ONE METHOD FOR BOTH SWEEPS: the identity sweep (findActiveRunUids()) judges a run dead past this age,
+     * and the lane set's age sweep must not judge a profile abandoned before it. Two formulas could drift so
+     * that the age sweep reaps the browser of a run the identity sweep still considers alive.
      */
-    private function releaseLanePortReservations(?int $lane = null): void
+    private function resolveLongestRunSeconds(): ?int
     {
-        $lanes = $lane === null ? array_keys($this->portReservations) : [$lane];
-        foreach ($lanes as $laneNo) {
-            if (! isset($this->portReservations[$laneNo])) {
-                continue;
-            }
-            $this->releaseReservation($this->portReservations[$laneNo]);
-            unset($this->portReservations[$laneNo]);
+        if ($this->maxRuntimeSeconds === null) {
+            return null;
         }
+        return (int) ceil($this->maxRuntimeSeconds + self::RUN_START_MARGIN_SECONDS);
     }
 
     /**
-     * Returns the UIDs of coordinator runs that may still legitimately own a Chrome profile dir, so
-     * reapProfilesOfInactiveRuns() can reclaim every OTHER unfinished run's profiles without ever
-     * touching a live one.
+     * Returns the UIDs of coordinator runs that may still legitimately own lane browser resources, so the
+     * lane set's identity sweep (BrowserLaneSetInterface::sweepLeftovers()) can reclaim every OTHER unfinished
+     * run's leftovers without ever touching a live one.
      *
      * WHY THE JUDGEMENT IS NOW A GUARANTEE, NOT AN ESTIMATE: every run is granted the SAME wall-clock
      * lifetime this coordinator was (the launcher timeout - see resolveMaxRuntime). Past that lifetime a
@@ -1726,7 +1769,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
      * WHY WE SKIP THE SWEEP ENTIRELY WHEN THE LIFETIME IS UNKNOWN: without the one authoritative number,
      * nothing bounds how long an unfinished run may run, so NOTHING can be proven dead. Rather than fall
      * back to a guessed age - the exact defect this change removes - we return NULL and let only the
-     * age-based (mtime) reapStaleChromeProfiles() sweep reclaim anything. NULL never means "unlimited";
+     * lane set's age-based sweep reclaim anything. NULL never means "unlimited";
      * it means "cannot conclude anything".
      *
      * WHY A TRUNCATED READ IS REFUSED: with no explicit limit, a default page size would silently drop
@@ -1745,7 +1788,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
         // Unknown lifetime: nothing bounds an unfinished run, so nothing can be proven dead. Skip the
         // identity sweep and leave reclamation to the age-based (mtime) sweep. WHY NOT A FALLBACK AGE:
         // any age we invented here would be the guessed constant this whole change exists to delete.
-        if ($this->maxRuntimeSeconds === null) {
+        if ($this->resolveLongestRunSeconds() === null) {
             return null;
         }
 
@@ -1775,7 +1818,7 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
             // The instant before which an unfinished run is provably dead: it has outlived the lifetime
             // every run is granted, plus the setup-gap margin. Anything at or after it is still within its
             // lifetime and stays active.
-            $deadBeforeSeconds = (int) ceil($this->maxRuntimeSeconds + self::RUN_START_MARGIN_SECONDS);
+            $deadBeforeSeconds = $this->resolveLongestRunSeconds();
             $activeSince = (new \DateTime())->sub(new \DateInterval('PT' . $deadBeforeSeconds . 'S'));
 
             $uids = [$currentRunUid];
@@ -1806,199 +1849,6 @@ class RunParallel extends AbstractAction implements iCanBeCalledFromCLI
             $this->getWorkbench()->getLogger()->logException($e);
             return null;
         }
-    }
-
-    /**
-     * End-of-run backstop that reaps orphaned lane Chrome trees and purges their profile dirs.
-     *
-     * WHY THIS EXISTS: fleet workers launch Chrome detached, so a worker that is
-     * hard-killed on timeout (Process::stop()) leaves its Chrome process tree running - the parent
-     * worker dies but the detached browser does not. Nothing else in the coordinator removes these:
-     * LocalChromeManager's own-leftover check only reaps a leftover at the NEXT run's launch on the same
-     * profile, so between runs the orphan tree and its locked profile dir linger (the observed
-     * symptom: six chrome.exe under \lane1 surviving a timed-out lane). This runs after the fleet,
-     * on every exit path, to leave the machine clean.
-     *
-     * WHY SCOPED TO THIS RUN'S OWN lane DIRS: profile dirs are named "<run_uid>_laneN", so globbing on
-     * * this run's UID touches nothing that belongs to a concurrent interactive tester run or to another
-     * * coordinator. Artefacts of runs that died before reaching this backstop are NOT this method's job -
-     * * they are reclaimed by the age-based reapStaleChromeProfiles() sweep at the start of the next run.
-     *
-     * WHY IT NEVER THROWS: it runs in perform()'s finally, so a throw would mask the real run
-     * outcome (or the original exception on the failure path). Every failure is logged loudly
-     * instead - a leftover Chrome is a nuisance, not a reason to fail an otherwise-finalized run.
-     *
-     * @param string $workingDir Installation root (the base all lane profile dirs are relative to)
-     */
-    private function cleanupLaneChromes(string $workingDir, string $runUid): void
-    {
-        try {
-            // Path comes from the single source of truth, so it can no longer drift from writeLaneConfig().
-            $profilesRoot = $this->chromeProfilesRoot($workingDir);
-            $laneDirs = glob($profilesRoot . DIRECTORY_SEPARATOR . LaneNaming::laneDirGlob($runUid), GLOB_ONLYDIR) ?: [];
-            if ($laneDirs === []) {
-                return;
-            }
-
-            $logger = $this->getWorkbench()->getLogger();
-
-            // One process snapshot for the whole cleanup, so chrome.exe is scanned exactly once.
-            // NULL means the snapshot could not be taken at all - typically because the machine is out
-            // of memory, which is precisely when orphans exist. Removing the lane dirs on that path
-            // would strip live browsers of their profile and leave processes nothing can attribute
-            // later, so the whole cleanup is abandoned loudly and left to the next run's startup sweep.
-            $chromeProcesses = $this->listChromeProcessCommandLines();
-            if ($chromeProcesses === null) {
-                $logger->warning('BDT parallel cleanup: could not enumerate chrome.exe processes - the end-of-run '
-                    . 'Chrome cleanup was SKIPPED (not completed) for run ' . $runUid . '. ' . count($laneDirs)
-                    . ' lane profile dir(s) were left in place; the next run reclaims them at startup.');
-                return;
-            }
-
-            $killedAny = false;
-            foreach ($laneDirs as $laneDir) {
-                // Compare in the SAME path namespace Chrome's command line uses. realpath() resolved the
-                // deploy junction (releases\<ver>\data -> shared\data) and shifted the string into a
-                // different namespace than the worker's getcwd()-based launch path, so the equality match
-                // could never hit on a junctioned deployment layout. glob() already returns the absolute
-                // dir in the launch namespace - use it as-is.
-                $killed = $this->reapChromeProfileDir($laneDir, $chromeProcesses);
-                foreach ($killed as $pid) {
-                    $logger->info('BDT parallel cleanup: killed orphan Chrome PID ' . $pid . ' bound to ' . $laneDir);
-                }
-                if ($killed !== []) {
-                    $killedAny = true;
-                }
-            }
-            // Chrome releases its profile file handles (ProcessSingleton lock, etc.) asynchronously
-            // after taskkill returns; removing a dir immediately would race those handles and leave a
-            // half-deleted profile. A short settle avoids that without polling.
-            if ($killedAny) {
-                usleep(1_000_000);
-            }
-
-            foreach ($laneDirs as $laneDir) {
-                if (! $this->removeDirectoryTree($laneDir)) {
-                    $logger->warning('BDT parallel cleanup: could not fully remove lane profile dir ' . $laneDir
-                        . ' - a Chrome handle may still be open. It will be overwritten on the next run.');
-                }
-            }
-        } catch (\Throwable $e) {
-            // Backstop for the backstop: never let cleanup break finalize.
-            try {
-                $this->getWorkbench()->getLogger()->logException($e);
-            } catch (\Throwable $ignored) {
-                // Logging itself failed (e.g. workbench already torn down) - nothing safe left to do.
-            }
-        }
-    }
-
-    /**
-     * Rejects a missing browser executable before creating a run or starting any lanes.
-     *
-     * Relative paths are resolved against the installation root, just as local browser startup
-     * resolves them against the worker's installation-root working directory. Checking here avoids
-     * turning one configuration error into a separate launch failure in every lane.
-     */
-    private static function validateCoordinatorExecutable(?string $executable, string $workingDir): void
-    {
-        $path = $executable;
-        if ($path !== null && $path !== '' && FilePathDataType::isRelative($path)) {
-            $path = rtrim($workingDir, '\\/') . DIRECTORY_SEPARATOR . $path;
-        }
-        if ($path === null || $path === '' || ! is_file($path)) {
-            throw new RuntimeException(
-                'Browser executable is not a file: ' . var_export($executable, true)
-                . '. Configure "executable" in the config of the selected browser in BROWSER.DEFINITIONS.'
-            );
-        }
-    }
-
-    /**
-     * Supplies the executable the worker launch configuration uses, so image enumeration matches it.
-     *
-     * WHY THIS IS STORED: sweeps run before workers launch, so they cannot infer the image name from
-     * a live Chrome process or a worker config file that has not yet been written.
-     */
-    protected function getBrowserExecutable(): ?string
-    {
-        return $this->browserExecutable;
-    }
-
-    /**
-     * Reaps the orphaned Chrome tree of ONE lane and removes its profile dir, right after a feature ends or
-     * the lane is killed.
-     *
-     * WHY INLINE, NOT ONLY AT END-OF-RUN: fleet workers launch Chrome detached, so Process::stop() on a
-     * timed-out worker kills the worker but leaves its Chrome tree alive. When EVERY lane runs to the
-     * wall-clock ceiling the coordinator itself may be killed by its launcher at that same moment, so a final
-     * cleanup step might never execute. Reaping the instant we give up on a lane - while the coordinator is
-     * provably still alive - frees the orphan regardless of what happens afterwards.
-     *
-     * WHY A WRAPPER: the reap itself is ChromeProfileReaperTrait::reapProfileDirQuietly(), shared with RunTest.
-     * This only fixes what every lane call needs - the lane's dir, its log label and the lane settle time - so
-     * the two call sites (feature end, killHungLane()) cannot pass different values.
-     *
-     * @param int    $lane   Lane number whose Chrome/profile to reap
-     * @param string $cwd    Installation root (same base writeLaneConfig() built the profile under)
-     * @param string $runUid UID of the run owning the lane
-     */
-    private function reapLaneProfile(int $lane, string $cwd, string $runUid): void
-    {
-        $this->reapProfileDirQuietly(
-            $this->laneProfileDir($cwd, $runUid, $lane),
-            'BDT parallel cleanup: lane ' . $lane,
-            self::LANE_REAP_SETTLE_MICROSECONDS
-        );
-    }
-
-    /**
-     * Builds the absolute profile dir of one lane of one run - the single source of truth for the path.
-     *
-     * WHY A HELPER: the path was previously rebuilt by hand in writeLaneConfig(), reapLaneProfile() and
-     * cleanupLaneChromes(). When the dir was made run-scoped (<run_uid>_laneN, to stop cross-account
-     * DPAPI/ProcessSingleton failures), only writeLaneConfig() was updated; the two reapers kept
-     * building the old fixed "laneN" name. They then matched nothing, killed nothing and - because
-     * removeDirectoryTree() reports a non-existent dir as successfully removed - reported success while
-     * silently doing nothing. Every Chrome tree and profile dir of every run leaked from that point on.
-     * Routing all three call sites through this method makes that class of drift impossible.
-     *
-     * @param string $workingDir Installation root
-     * @param string $runUid     UID of the run owning the lane
-     * @param int    $lane       Lane number
-     * @return string Absolute profile dir path
-     */
-    private function laneProfileDir(string $workingDir, string $runUid, int $lane): string
-    {
-        return BdtPaths::absolute($workingDir, ...$this->laneProfileSegments($runUid, $lane));
-    }
-
-    /**
-     * Returns the BdtPaths segments of one lane's profile dir: the profiles folder and the lane_id.
-     *
-     * WHY SEGMENTS: laneProfileDir() resolves them and ensureLaneProfileDir() creates them through
-     * BdtPaths::ensure(), which takes segments. Both reading this one list is what keeps the created and the
-     * reaped dir the same; the dir name itself comes from LaneNaming, which the orphan sweep parses back.
-     *
-     * @return string[]
-     */
-    private function laneProfileSegments(string $runUid, int $lane): array
-    {
-        return [BdtPaths::FOLDER_CHROME_PROFILES, LaneNaming::laneId($runUid, $lane)];
-    }
-
-    /**
-     * Builds the absolute chrome_profiles root shared by all runs and by the interactive RunTest action.
-     *
-     * WHY SEPARATE FROM laneProfileDir(): the stale-profile sweep operates on the root, not on a single
-     * lane, and must not re-derive the path independently.
-     *
-     * @param string $workingDir Installation root
-     * @return string Absolute chrome_profiles root path
-     */
-    private function chromeProfilesRoot(string $workingDir): string
-    {
-        return BdtPaths::absolute($workingDir, BdtPaths::FOLDER_CHROME_PROFILES);
     }
 
     /**

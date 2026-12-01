@@ -7,11 +7,12 @@ use Symfony\Component\Yaml\Yaml;
 /**
  * Shared port-band resolution and free-port probing for BDT coordinators.
  *
- * WHY A TRAIT: both RunParallel (scheduled fleet) and LocalChromeManager (the interactive session of a
- * RunTest run) must allocate collision-free Chrome remote-debugging ports on a shared server. Keeping
+ * WHY A TRAIT: both LocalChromeLaneSet (RunParallel's scheduled fleet) and LocalChromeManager (the
+ * interactive session of a RunTest run) must allocate collision-free Chrome remote-debugging ports on a
+ * shared server. Keeping
  * one implementation guarantees the two paths can never drift apart in how they read the
  * per-project override file or how they probe for a free port. The trait expects the using
- * class to provide getWorkbench() (all AbstractAction subclasses and browser managers do).
+ * class to provide getWorkbench() (the browser managers and the lane set do).
  *
  * The cross-process lock protocol a port reservation is built on lives in CrossProcessLockTrait, which
  * this trait uses: a class that needs a lock but no port takes only that one.
@@ -119,6 +120,48 @@ trait PortProbingTrait
     }
 
     /**
+     * Returns the total time (seconds) one reserveFreePort() call may spend in leftover reclaims.
+     *
+     * WHY A TOTAL BUDGET: a single reclaim waits a bounded time for its port, but a band full of stubborn
+     * leftovers would add those waits up and stall a run's start for minutes. Once the budget is spent, bound
+     * ports are skipped as without a reclaim; a reclaim already running finishes, so the budget can be
+     * exceeded by at most one reclaim. A method instead of a trait constant (PHP 8.2+, see
+     * getPortBandOverrideFileName()); a using class may define its own.
+     */
+    private function getLeftoverReclaimBudgetSeconds(): float
+    {
+        return 10.0;
+    }
+
+    /**
+     * Returns the lock-file prefix of port reservations ("port" -> port_<n>.lock).
+     *
+     * WHY A METHOD: reserveFreePort() and reservePortLockIfFree() must take the SAME lock for a port, or a
+     * process asking one of them would not see a port held through the other. Trait constants need PHP 8.2+
+     * (see getPortBandOverrideFileName()).
+     */
+    private function getPortLockPrefix(): string
+    {
+        return 'port';
+    }
+
+    /**
+     * Takes the lock of exactly ONE port if no live process holds it, without waiting and without probing the
+     * port; NULL when it is held or cannot be opened.
+     *
+     * WHY IT EXISTS: a profile dir named after a port (e.g. interactive<port>) belongs to whoever holds that
+     * port's lock. Winning the lock for a moment proves the owner is gone, so its leftovers may be reclaimed -
+     * and holding it while reclaiming keeps a new owner from creating a fresh dir that the reclaim would then
+     * delete. Release via releaseReservation().
+     *
+     * @return array{number:int,handle:resource,lockPath:string}|null
+     */
+    private function reservePortLockIfFree(int $port): ?array
+    {
+        return $this->reserveNumberedLock($this->getPortLockPrefix(), $port, $port);
+    }
+
+    /**
      * Atomically reserves the first free port in the band ACROSS PROCESSES and returns a
      * reservation the caller MUST release when the run ends.
      *
@@ -140,23 +183,49 @@ trait PortProbingTrait
      * The caller keeps ['handle'] OPEN for the life of the run; closing it (or process exit) drops
      * the lock. Release via releaseReservation().
      *
+     * WHY AN OPTIONAL RECLAIM CALLBACK: a port lock is held by its owner for its whole session, so a lock this
+     * method wins proves the previous owner is gone. A port that is nevertheless bound is then held either by
+     * a foreign process or by a browser the dead owner left behind. Without the callback that port is skipped -
+     * and a hard-killed run's detached browser keeps its port out of the band for hours. The callback (only the
+     * caller knows what "our leftover" looks like) may free such a port; it is called ONLY with the lock held
+     * and the port bound, and the port is used only if it is unbound afterwards. It must never throw: it runs
+     * while the lock is held, inside the scan.
+     *
      * @param int   $start First port of the band (inclusive)
      * @param int   $end   Last port of the band (inclusive)
      * @param int[] $held  Ports already reserved earlier in THIS process (same-process fast skip)
+     * @param callable|null $reclaimOwnLeftover fn(int $port): bool - TRUE when it freed the bound port
      * @return array{port:int,handle:resource,lockPath:string}
      * @throws RuntimeException if every port in the band is bound or reserved by another run
      */
-    private function reserveFreePort(int $start, int $end, array $held = []): array
+    private function reserveFreePort(int $start, int $end, array $held = [], ?callable $reclaimOwnLeftover = null): array
     {
         // Only after winning the reservation do we ask the OS whether the port is actually free: it could
         // be bound by something outside BDT, or by a run still inside its own reservation-to-bind
-        // window. If busy, the lock is released again and the scan goes on.
+        // window. If busy, the lock is released again and the scan goes on. Reclaims share one waiting budget
+        // per call (see getLeftoverReclaimBudgetSeconds()); once it is spent a bound port is skipped.
+        $budget = $this->getLeftoverReclaimBudgetSeconds();
+        $spent = 0.0;
         $reservation = $this->reserveNumberedLock(
-            'port',
+            $this->getPortLockPrefix(),
             $start,
             $end,
             $held,
-            fn(int $port): bool => ! $this->isPortBound($port)
+            function (int $port) use ($reclaimOwnLeftover, $budget, &$spent): bool {
+                if (! $this->isPortBound($port)) {
+                    return true;
+                }
+                if ($reclaimOwnLeftover === null || $spent >= $budget) {
+                    return false;
+                }
+                $startedAt = microtime(true);
+                try {
+                    $freed = $reclaimOwnLeftover($port);
+                } finally {
+                    $spent += microtime(true) - $startedAt;
+                }
+                return $freed && ! $this->isPortBound($port);
+            }
         );
         if ($reservation === null) {
             throw new RuntimeException(

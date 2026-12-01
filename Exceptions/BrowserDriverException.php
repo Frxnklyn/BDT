@@ -3,7 +3,7 @@ namespace axenox\BDT\Exceptions;
 
 use axenox\BDT\Behat\BrowserManagers\BrowserManagerFactory;
 use axenox\BDT\Behat\BrowserManagers\BrowserTabControlInterface;
-use axenox\BDT\Behat\BrowserManagers\SupportsParallelLanesInterface;
+use axenox\BDT\Behat\BrowserManagers\OwnsBrowserProcessInterface;
 use axenox\BDT\Exceptions\ConfigException;
 use Behat\Mink\Session;
 use exface\Core\CommonLogic\UxonObject;
@@ -67,7 +67,7 @@ class BrowserDriverException extends RuntimeException
     {
         try {
             $manager = BrowserManagerFactory::getInstance();
-            return $manager instanceof SupportsParallelLanesInterface ? $manager->getPid() : null;
+            return $manager instanceof OwnsBrowserProcessInterface ? $manager->getPid() : null;
         } catch (ConfigException $e) {
             // The debug widget can be built before formatter initialization, when no manager exists yet.
             return null;

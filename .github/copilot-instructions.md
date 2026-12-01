@@ -102,8 +102,16 @@ Existing shared building blocks — use them instead of reimplementing:
 | Behat command line + shell quoting/validation of every interpolated value | `BehatCommandBuilder` |
 | Generated interactive / lane Behat config (extensions + YAML writer) | `GeneratedBehatConfig` (takes a `BrowserConfigFragment`, never a manager) |
 | What a generated config needs from the browser (Mink api_url, optional base_url, `browser` name + config) | `BrowserConfigFragment` (immutable; built by the browser manager) |
-| Local browser fragment for a port + profile dir (interactive session and RunParallel lanes) | `SupportsParallelLanesInterface::buildLaneConfigFragment()` |
+| Local browser fragment for a port + profile dir (interactive session and RunParallel lanes) | `LocalChromeManager`'s private `buildConfigFragment()` - reached through `reserveSession()` or a lane lease, never called directly |
 | Reserving ONE interactive browser session (port/profile or endpoint lock + attach), its config file key, its console line and its cleanup | `BrowserManagerInterface::reserveSession()` -> `BrowserLeaseInterface` (`getConfigFragment()`, `getConfigFileKey()`, `describe()`, idempotent `release()`) |
+| Everything browser-specific of ONE RunParallel run: up-front config check, banner value, startup sweeps, lane reservation, end-of-run cleanup (all lane browsers gone BEFORE any lane port is unlocked) | `SupportsParallelLanesInterface::validateForLanes()` / `openLaneSet()` -> `BrowserLaneSetInterface` (`describe()`, `sweepLeftovers()`, `reserveLane()`, `close()`); local: `LocalChromeLaneSet` |
+| ONE RunParallel lane: its config fragment, per-feature prepare / reset (never throws), early give-back | `BrowserLaneLeaseInterface` (`prepareForFeature()`, `resetAfterFeature()`, `release()`), implemented by `BrowserLaneLease` |
+| Age threshold of the lane set's stale-profile sweep (at least this; never less than the longest run) | `LocalChromeManager::STALE_PROFILE_MAX_AGE_SECONDS`, `RunParallel::resolveLongestRunSeconds()` |
+| Whether a browser process belongs to THIS installation (every kill decision) | `ChromeProfileReaperTrait::isProfileOfThisInstallation()` - never match on profile names or the `chrome_profiles` marker alone |
+| A port whose lock was won but which a dead run's browser of this installation still listens on; `interactive<port>` dirs of dead RunTests; doStart's leftover check | `LocalChromeLeftoverReclaimer` (`reclaimOwnLeftoverOnPort()`, `reclaimDeadInteractiveProfiles()`, `isOwnLeftover()`), created by `LocalChromeManager` and handed to `LocalChromeLaneSet` |
+| Total time one port scan may spend in reclaims | `PortProbingTrait::getLeftoverReclaimBudgetSeconds()` (10 s) |
+| Taking ONE port's lock without waiting (e.g. to prove an `interactive<port>` owner is gone) | `PortProbingTrait::reservePortLockIfFree()` |
+| PID / debugging port of a browser BDT launched itself (diagnostics only) | `OwnsBrowserProcessInterface` (`getPid()`, `getPort()`) - never assume them on `SupportsParallelLanesInterface` |
 | Lane ids, lane profile dir names, slot tokens (`<uid>_laneN`, `<uid>_interactiveN`) | `LaneNaming` |
 | Every path below `data/axenox/BDT` (logs, profiles, locks, screenshots) | `BdtPaths` |
 | Run row lifecycle: open, expected counts, run log, log dir/files, failure, finalize, run UID in messages | `RunLifecycle` |
@@ -116,7 +124,7 @@ Existing shared building blocks — use them instead of reimplementing:
 | Killing orphan Chrome / removing profile dirs / stale sweeps | `ChromeProfileReaperTrait` |
 | Kill + remove ONE profile dir, logged, never throwing | `ChromeProfileReaperTrait::reapProfileDirQuietly()` |
 | Retrying a DB write the server chose as a deadlock victim | `DeadlockRetryTrait` |
-| Lane profile directory path | `RunParallel::laneProfileDir()` |
+| Lane profile directory path | `LocalChromeLaneSet::laneProfileDir()` (private) |
 | Feature key normalization | `RunParallel::featureKeyFromPath()` |
 | Path normalization | `FilePathDataType::normalize()` |
 | Substring helpers | `StringDataType` |
@@ -158,10 +166,10 @@ failure is at least logged somewhere that does not depend on the database.
 ## 8. Resources before logging
 
 ```php
-$process->stop(0);          // 1. free the OS resource
-$this->reapLaneProfile(...) // 2. reclaim disk / kill orphan Chrome
-$this->writeRunLog(...)     // 3. file-based log (no DB dependency)
-$logger->error(...);        // 4. DB-backed logging LAST, and guarded
+$process->stop(0);              // 1. free the OS resource
+$laneLease->resetAfterFeature() // 2. reclaim disk / kill orphan Chrome (the lane set's reapLaneProfile())
+$this->writeRunLog(...)         // 3. file-based log (no DB dependency)
+$logger->error(...);            // 4. DB-backed logging LAST, and guarded
 ```
 
 The workbench logger writes to a database that may be exactly what is broken. Anything after a
