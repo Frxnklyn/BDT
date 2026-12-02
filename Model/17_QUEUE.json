@@ -59,7 +59,7 @@
         {
             "_EXPORT_SUMMARY": "Behat tasks",
             "CREATED_ON": "2025-08-14 11:47:14",
-            "MODIFIED_ON": "2026-08-17 11:59:58",
+            "MODIFIED_ON": "2026-12-02 08:18:20",
             "CREATED_BY_USER": "0x31000000000000000000000000000000",
             "MODIFIED_BY_USER": "0x11efa72c1fb56dfea72c025041000001",
             "UID": "0x11f0b189a8acf06ab189025041000001",
@@ -77,8 +77,8 @@
                 },
                 "error_log_level": "critical",
                 "allowed_commands": [
-                    "#^vendor[/\\\\]bin[/\\\\]action axenox\\.BDT:(?:RunTest|RunParallel)(?: --[a-z][a-z0-9_-]*=(?:\"[\\p{L}0-9@_.:\\/\\\\,~=\\-+ &|()]*(?<![\\\\/])\"|[\\p{L}0-9@_.:\\/\\\\,~=\\-+]+))*$#iDu",
-                    "#^vendor[/\\\\]bin[/\\\\]action axenox\\.BDT:Behat init$#iD"
+                    "#^vendor[/\\\\]bin[/\\\\]action axenox\\.BDT:Behat init$#iD",
+                    "#^vendor[/\\\\]bin[/\\\\]action axenox\\.BDT:(?:RunTest|RunParallel)(?: --[a-z][a-z0-9_-]*=(?:\"[\\p{L}0-9@_.:\\/\\\\,~=\\-+ &|()]*(?<![\\\\/])\"|[\\p{L}0-9@_.:\\/\\\\,~=\\-+]+))*$#iDu"
                 ]
             },
             "NAME": "Behat tasks"
