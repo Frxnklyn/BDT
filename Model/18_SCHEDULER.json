@@ -63,7 +63,7 @@
         {
             "_EXPORT_SUMMARY": "Parallel run Status::Ready",
             "CREATED_ON": "2026-06-29 13:22:57",
-            "MODIFIED_ON": "2026-12-01 12:27:45",
+            "MODIFIED_ON": "2026-12-02 08:19:01",
             "CREATED_BY_USER": "0x11efa72c1fb56dfea72c025041000001",
             "MODIFIED_BY_USER": "0x11efa72c1fb56dfea72c025041000001",
             "UID": "0x11f18b2de187f2688b2d025041000001",
@@ -79,7 +79,7 @@
                 "task_to_run": {
                     "class": "\\exface\\Core\\CommonLogic\\Tasks\\CliScriptTask",
                     "commands": [
-                        "vendor/bin/action axenox.BDT:Behat init",
+                        "vendor\\bin\\action axenox.BDT:Behat init",
                         "vendor\\bin\\action axenox.BDT:RunParallel --tags=@Status::Ready"
                     ],
                     "command_timeout": "5 hours",
